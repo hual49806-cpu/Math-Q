@@ -72,12 +72,18 @@
   };
 
   let state=loadState();
+  let observedDay=todayKey();
   let answerLocked=false,nextQuestionTimer=null;
   let audioContext=null;
   const $=id=>document.getElementById(id);
 
   function clone(obj){return JSON.parse(JSON.stringify(obj))}
-  function todayKey(){return new Date().toISOString().slice(0,10)}
+  function todayKey(){return window.SaveSystem.todayKey()}
+  function syncDaily(){
+    if(!window.SaveSystem.refreshDaily(state,todayKey()))return false;
+    saveState();return true
+  }
+  function checkDay(){if(observedDay!==todayKey())render()}
   function loadState(){
     return window.SaveSystem.load(defaultState,todayKey())
   }
@@ -212,7 +218,8 @@
   ]}
   function claimedKey(key){return `claimed_${key}`}
   function claimTask(task){
-    if(state.daily[claimedKey(task.key)]||state.daily[task.key]<task.target)return;
+    if(syncDaily())render();
+    if(state.daily.date>todayKey()||state.daily[claimedKey(task.key)]||state.daily[task.key]<task.target)return;
     state.daily[claimedKey(task.key)]=true;state.coins+=task.reward;flyCoins(task.reward);sound('correct');
     showNotice(`任務完成，獲得 ${task.reward} 金幣`);saveState();render()
   }
@@ -222,7 +229,7 @@
       const value=Math.min(state.daily[task.key],task.target),done=value>=task.target,claimed=!!state.daily[claimedKey(task.key)];
       const card=document.createElement('div');card.className='task-card'+(done?' done':'');
       card.innerHTML=`<h3>${done?'✅':'🎯'} ${task.label}</h3><div>${value} / ${task.target}</div><div class="task-progress"><div style="width:${value/task.target*100}%"></div></div><p>獎勵：${task.reward} 金幣</p>`;
-      const b=document.createElement('button');b.className=done&&!claimed?'primary':'secondary';b.textContent=claimed?'已領取':done?'領取獎勵':'進行中';b.disabled=!done||claimed;
+      const b=document.createElement('button');b.className=done&&!claimed?'primary':'secondary';b.textContent=claimed?'已領取':done?'領取獎勵':'進行中';b.disabled=!done||claimed||state.daily.date>todayKey();
       b.addEventListener('click',()=>claimTask(task));card.appendChild(b);wrap.appendChild(card)
     })
   }
@@ -233,7 +240,8 @@
     $('teacherSummary').innerHTML=data.map(([a,b])=>`<div class="teacher-card"><span>${a}</span><b>${b}</b></div>`).join('')
   }
   function useGacha(){
-    if(state.daily.gachaUsed)return;
+    if(syncDaily())render();
+    if(state.daily.date>todayKey()||state.daily.gachaUsed)return;
     const prizes=[
       {text:'獲得 50 金幣',coins:50},{text:'獲得 30 金幣',coins:30},
       {text:'獲得胡蘿蔔 ×2',food:'carrot',count:2},{text:'獲得小魚乾 ×2',food:'fish',count:2},
@@ -246,7 +254,7 @@
   }
   function renderGacha(){
     $('gachaStatus').textContent=state.daily.gachaUsed?'今天已抽過，明天再來！':'今天尚未抽取，可免費抽一次。';
-    $('gachaButton').disabled=state.daily.gachaUsed;$('gachaButton').textContent=state.daily.gachaUsed?'今日已抽取':'免費抽一次'
+    $('gachaButton').disabled=state.daily.gachaUsed||state.daily.date>todayKey();$('gachaButton').textContent=state.daily.gachaUsed?'今日已抽取':'免費抽一次'
   }
 
   const LOGIN_REWARDS=[
@@ -259,10 +267,10 @@
     {label:'稀有蛋×1',emoji:'🥚',rareEggs:1}
   ];
 
-  function dateKey(date=new Date()){return date.toISOString().slice(0,10)}
+  function dateKey(date=new Date()){return window.SaveSystem.todayKey(date)}
   function dayDiff(a,b){
     if(!a||!b)return 999;
-    return Math.round((new Date(b+'T00:00:00')-new Date(a+'T00:00:00'))/86400000)
+    return Math.round((new Date(b+'T00:00:00Z')-new Date(a+'T00:00:00Z'))/86400000)
   }
   function addRandomFood(count=1){
     const keys=Object.keys(FOODS),key=keys[rand(0,keys.length-1)];
@@ -281,8 +289,9 @@
     return texts.join('、')
   }
   function claimDailyLogin(){
+    if(syncDaily())render();
     const today=dateKey(),last=state.login.lastClaimDate;
-    if(last===today)return;
+    if(state.daily.date>today||last>=today)return;
     const diff=dayDiff(last,today);
     state.login.streak=diff===1?Math.min(7,(state.login.streak||0)+1):1;
     state.login.lastClaimDate=today;
@@ -293,15 +302,15 @@
     saveState();render()
   }
   function renderLogin(){
-    const today=dateKey(),claimed=state.login.lastClaimDate===today;
+    const today=dateKey(),claimed=state.login.lastClaimDate>=today,clockBehind=state.daily.date>today||state.login.lastClaimDate>today;
     const nextStreak=claimed?state.login.streak:(dayDiff(state.login.lastClaimDate,today)===1?Math.min(7,(state.login.streak||0)+1):1);
     $('loginRewards').innerHTML=LOGIN_REWARDS.map((r,i)=>{
       const day=i+1,current=day===nextStreak,done=claimed&&day<=state.login.streak;
       return `<div class="login-day ${current?'current':''} ${done?'claimed':''}"><b>第${day}天</b><div>${r.emoji}</div><small>${r.label}</small></div>`
     }).join('');
-    $('claimLogin').disabled=claimed;
+    $('claimLogin').disabled=claimed||clockBehind;
     $('claimLogin').textContent=claimed?'今日已領取':'領取今日獎勵';
-    $('loginStatus').textContent=claimed?`今日已領取，連續登入第${state.login.streak}天。`:`今天可領取第${nextStreak}天獎勵。`
+    $('loginStatus').textContent=clockBehind?'裝置日期早於已記錄日期，暫停每日獎勵。':claimed?`今日已領取，連續登入第${state.login.streak}天。`:`今天可領取第${nextStreak}天獎勵。`
   }
   function rewardBurst(items=['✨','🎉','⭐']){
     const wrap=document.createElement('div');wrap.className='reward-burst';
@@ -500,6 +509,7 @@
     if(answerLocked)return;
     const value=$('answer').value.trim();
     if(!value){$('feedback').textContent='請先輸入答案。';return}
+    syncDaily();
     answerLocked=true;
     const time=Math.max(1,(Date.now()-state.questionStartedAt)/1000);
     const isCorrect=Number(value)===state.answer;
@@ -582,6 +592,7 @@
       b.disabled=state.inventory[key]<=0||state.pets[state.pet].hunger>=100;
       b.addEventListener('click',()=>{
         if(state.inventory[key]<=0)return;
+        syncDaily();
         const ps=state.pets[state.pet],name=ps.name;
         state.inventory[key]--;
         if(refused){
@@ -631,6 +642,7 @@
   }
 
   function render(){
+    syncDaily();observedDay=todayKey();
     applyHungerDecay();
     const level=getLevel(),p=PETS[state.pet],ps=state.pets[state.pet],stageIndex=getEffectiveStageIndex(state.pet),stage=p.stages[stageIndex];
     $('playerNameDisplay').textContent=state.player.name||'尚未設定';
@@ -688,7 +700,9 @@
     try{
       const imported=await window.SaveSystem.importFromFile(file,defaultState,todayKey());
       if(confirm('匯入後會覆蓋目前進度，確定繼續嗎？')){
-        state=imported;
+        syncDaily();
+        window.SaveSystem.refreshDaily(imported,todayKey());
+        state=window.SaveSystem.preserveDailyClaims(imported,state);
         saveState();
         applyHungerDecay();
         render();
@@ -705,8 +719,12 @@
   $('openChest').addEventListener('click',openTreasureChest);
   $('gachaButton').addEventListener('click',useGacha);
   $('resetToday').addEventListener('click',()=>{
-    if(confirm('確定要重設今天的紀錄嗎？')){
-      state.daily={date:todayKey(),answered:0,correct:0,feeds:0,maxCombo:0,gachaUsed:false};saveState();render();showNotice('今日紀錄已重設')
+    if(syncDaily())render();
+    if(state.daily.date>todayKey()||state.daily.teacherResetUsed){showNotice('今日已重設或裝置日期異常');return}
+    if(confirm('確定要重設今天的紀錄嗎？已領取的獎勵不會重設。')){
+      if(syncDaily())render();
+      if(state.daily.date>todayKey()||state.daily.teacherResetUsed)return;
+      Object.assign(state.daily,{answered:0,correct:0,feeds:0,maxCombo:0,teacherResetUsed:true});saveState();render();showNotice('今日紀錄已重設')
     }
   });
   $('closeModal').addEventListener('click',()=>$('levelModal').classList.add('hidden'));
@@ -714,5 +732,8 @@
   applyHungerDecay();
   render();generateQuestion();
   if(!state.player.name)openPlayerModal(false);
-  setInterval(()=>{if(applyHungerDecay())render()},60000)
+  setInterval(()=>{if(applyHungerDecay())render()},60000);
+  setInterval(checkDay,1000);
+  window.addEventListener('focus',checkDay);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkDay()})
 })();

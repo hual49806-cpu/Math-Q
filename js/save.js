@@ -5,6 +5,41 @@
   const CURRENT_VERSION = 13;
   const LEGACY_KEYS = ['petMathV10', 'petMathV8', 'petMathV5'];
 
+  // Daily rewards follow Taiwan civil time, independent of device timezone.
+  const DAILY_DATE_BASIS = 'taiwan-utc8-v1';
+  function todayKey(date = new Date()) {
+    return new Date(date.getTime() + 8 * 3600000).toISOString().slice(0, 10);
+  }
+  function validDateKey(key) {
+    if (typeof key !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(key)) return false;
+    const date = new Date(key + 'T00:00:00Z');
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === key;
+  }
+  function legacyDailyKey(key, today) {
+    if (!validDateKey(key)) return '';
+    if (key >= today) return key;
+    // A legacy UTC day overlaps the following Taiwan day. Prefer preventing a second reward.
+    return new Date(Date.parse(key + 'T00:00:00Z') + 86400000).toISOString().slice(0, 10);
+  }
+  function refreshDaily(state, today = todayKey()) {
+    if (validDateKey(state.daily.date) && state.daily.date >= today) return false;
+    state.daily = {date: today, answered: 0, correct: 0, feeds: 0, maxCombo: 0, gachaUsed: false, teacherResetUsed: false};
+    return true;
+  }
+  function preserveDailyClaims(imported, current) {
+    if (current.daily.date > imported.daily.date) imported.daily = clone(current.daily);
+    else if (current.daily.date === imported.daily.date) {
+      for (const key of ['claimed_answered', 'claimed_correct', 'claimed_feeds', 'gachaUsed', 'teacherResetUsed']) {
+        if (current.daily[key]) imported.daily[key] = true;
+      }
+    }
+    if (current.login.lastClaimDate > imported.login.lastClaimDate) imported.login = clone(current.login);
+    else if (current.login.lastClaimDate && current.login.lastClaimDate === imported.login.lastClaimDate) {
+      imported.login.streak = Math.max(current.login.streak || 0, imported.login.streak || 0);
+    }
+    return imported;
+  }
+
   function clone(value) {
     return JSON.parse(JSON.stringify(value));
   }
@@ -66,16 +101,13 @@
     merged.storageVersion = CURRENT_VERSION;
     merged.updatedAt = Date.now();
 
-    if (merged.daily.date !== todayKey) {
-      merged.daily = {
-        date: todayKey,
-        answered: 0,
-        correct: 0,
-        feeds: 0,
-        maxCombo: 0,
-        gachaUsed: false
-      };
+    if (!saved || saved.dailyDateBasis !== DAILY_DATE_BASIS) {
+      merged.daily.date = legacyDailyKey(merged.daily.date, todayKey);
+      merged.login.lastClaimDate = legacyDailyKey(merged.login.lastClaimDate, todayKey);
     }
+    if (!validDateKey(merged.login.lastClaimDate)) merged.login.lastClaimDate = '';
+    merged.dailyDateBasis = DAILY_DATE_BASIS;
+    refreshDaily(merged, todayKey);
     return merged;
   }
 
@@ -85,7 +117,7 @@
     if (previous) localStorage.setItem(BACKUP_KEY, previous);
     localStorage.setItem(PRIMARY_KEY, serialized);
 
-    const today = new Date().toISOString().slice(0, 10);
+    const today = todayKey();
     const daily = safeParse(localStorage.getItem(DAILY_BACKUP_KEY));
     if (!daily || daily.backupDate !== today) {
       localStorage.setItem(DAILY_BACKUP_KEY, JSON.stringify({
@@ -141,6 +173,9 @@
 
   window.SaveSystem = {
     version: CURRENT_VERSION,
+    todayKey,
+    refreshDaily,
+    preserveDailyClaims,
     load,
     save,
     exportToFile,
