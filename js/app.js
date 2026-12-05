@@ -536,7 +536,8 @@
     Object.entries(PETS).forEach(([key,p])=>{
       const b=document.createElement('button');
       b.className='pet-button'+(key===state.pet?' active':'');
-      b.innerHTML=`<img src="${p.image}" alt="${p.label}"><span><b>${p.label}</b><br><small>${state.pets[key].name}・Lv.${getLevel(key)}</small></span>`;
+      b.innerHTML=`<img src="${p.image}" alt="${p.label}"><span><b>${p.label}</b><br><small></small></span>`;
+      b.querySelector('small').textContent=`${state.pets[key].name}・Lv.${getLevel(key)}`;
       b.addEventListener('click',()=>{state.pet=key;saveState();render()});
       wrap.appendChild(b)
     })
