@@ -72,6 +72,7 @@
   };
 
   let state=loadState();
+  let answerLocked=false,nextQuestionTimer=null;
   let audioContext=null;
   const $=id=>document.getElementById(id);
 
@@ -393,6 +394,8 @@
   }
 
   function generateQuestion(){
+    clearTimeout(nextQuestionTimer);
+    nextQuestionTimer=null;
     const type=chooseAdaptiveType();
     let text='',answer=0;
 
@@ -470,6 +473,7 @@
     $('question').textContent=text;
     $('questionType').textContent=TYPE_LABELS[type];
     $('gradeScope').textContent=`${state.grade}年級範圍：${GRADE_SCOPES[state.grade]}`;
+    answerLocked=false;
     $('answer').value='';$('answer').focus();renderAI()
   }
 
@@ -493,8 +497,10 @@
   }
 
   function submitAnswer(){
+    if(answerLocked)return;
     const value=$('answer').value.trim();
     if(!value){$('feedback').textContent='請先輸入答案。';return}
+    answerLocked=true;
     const time=Math.max(1,(Date.now()-state.questionStartedAt)/1000);
     const isCorrect=Number(value)===state.answer;
     const stats=ensureTypeStats(state.currentType);
@@ -528,7 +534,7 @@
       $('levelModal').classList.remove('hidden');sound('level')
     }
     saveState();render();
-    setTimeout(generateQuestion,900)
+    nextQuestionTimer=setTimeout(generateQuestion,900)
   }
 
   function renderPets(){
