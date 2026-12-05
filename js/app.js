@@ -434,7 +434,9 @@
     if(type==='g7_sci'){const a=rand(1,9),n=rand(2,6);text=`${a} × 10^${n} 展開後有幾個0？`;answer=n}
     if(type==='g7_linear'){const x=rand(-10,15),a=rand(2,8),b=rand(-20,20);text=`${a}x ${b>=0?'+':'−'} ${Math.abs(b)} = ${a*x+b}\nx = ?`;answer=x}
     if(type==='g7_system'){
-      const x=rand(-8,12),y=rand(-8,12),a=rand(1,5),b=rand(1,5),c=rand(1,5),d=rand(1,5);
+      const x=rand(-8,12),y=rand(-8,12),a=rand(1,5),b=rand(1,5),c=rand(1,5);
+      let d=rand(1,5);
+      if(a*d===b*c)d=d===5?4:d+1;
       text=`${a}x + ${b}y = ${a*x+b*y}\n${c}x + ${d}y = ${c*x+d*y}\n求 x + y`;answer=x+y
     }
     if(type==='g7_proportion'){const a=rand(2,9),b=rand(2,9),k=rand(2,10);text=`${a}/${b} = ${a*k}/x\nx = ?`;answer=b*k}
