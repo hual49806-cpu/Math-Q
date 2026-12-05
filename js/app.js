@@ -422,7 +422,7 @@
 
     if(type==='g5_fraction'){const d=rand(3,12),a=rand(1,d-1),b=rand(1,d-1);text=`${a}/${d} + ${b}/${d}\n未約分答案的分子是多少？`;answer=a+b}
     if(type==='g5_decimal'){const a=rand(100,999)/10,b=rand(10,99)/10;text=`${a.toFixed(1)} − ${b.toFixed(1)} = ?\n答案乘以10是多少？`;answer=Math.round((a-b)*10)}
-    if(type==='g5_average'){const a=rand(40,90),b=rand(40,90),c=rand(40,90);const sum=a+b+c;const adjusted=sum-sum%3;text=`三次成績為 ${a}、${b}、${c+(3-sum%3)%3}\n平均是多少？`;answer=(adjusted+(3-sum%3)%3)/3}
+    if(type==='g5_average'){const a=rand(40,90),b=rand(40,90),c=rand(40,90);const sum=a+b+c;const adjustedC=c+(3-sum%3)%3;text=`三次成績為 ${a}、${b}、${adjustedC}\n平均是多少？`;answer=(a+b+adjustedC)/3}
     if(type==='g5_volume'){const a=rand(2,10),b=rand(2,10),c=rand(2,10);text=`長方體長${a}、寬${b}、高${c}\n體積是多少？`;answer=a*b*c}
 
     if(type==='g6_ratio'){const a=rand(2,9),b=rand(2,9),k=rand(2,8);text=`${a}：${b} = ${a*k}：□`;answer=b*k}
