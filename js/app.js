@@ -417,7 +417,7 @@
     if(type==='g4_addsub'){let a=rand(1000,9999),b=rand(1000,9999);if(Math.random()<.5){text=`${a} + ${b} = ?`;answer=a+b}else{if(b>a)[a,b]=[b,a];text=`${a} − ${b} = ?`;answer=a-b}}
     if(type==='g4_mul'){const a=rand(100,999),b=rand(10,49);text=`${a} × ${b} = ?`;answer=a*b}
     if(type==='g4_div'){const d=rand(10,30),q=rand(10,99);text=`${d*q} ÷ ${d} = ?`;answer=q}
-    if(type==='g4_factor'){const n=rand(12,60),factors=[];for(let i=1;i<=n;i++)if(n%i===0)factors.push(i);const pick=factors[rand(0,factors.length-1)];text=`${pick} 是 ${n} 的因數嗎？\n是請輸入1，不是請輸入0`;answer=1}
+    if(type==='g4_factor'){const n=rand(12,60),factors=[],nonFactors=[];for(let i=1;i<=n;i++)(n%i===0?factors:nonFactors).push(i);const choices=rand(0,1)?factors:nonFactors;const pick=choices[rand(0,choices.length-1)];text=`${pick} 是 ${n} 的因數嗎？\n是請輸入1，不是請輸入0`;answer=n%pick===0?1:0}
     if(type==='g4_decimal'){const a=rand(10,99)/10,b=rand(10,99)/10;text=`${a.toFixed(1)} + ${b.toFixed(1)} = ?\n答案乘以10是多少？`;answer=Math.round((a+b)*10)}
 
     if(type==='g5_fraction'){const d=rand(3,12),a=rand(1,d-1),b=rand(1,d-1);text=`${a}/${d} + ${b}/${d}\n未約分答案的分子是多少？`;answer=a+b}
