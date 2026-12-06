@@ -1,0 +1,77 @@
+name: Math-Q CI 001 browser capability
+on:
+  push:
+    branches: [test/math-q-browser]
+permissions:
+  contents: read
+jobs:
+  chromium-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install browser
+        run: |
+          python -m pip install playwright==1.52.0
+          python -m playwright install --with-deps chromium
+      - name: Run isolated browser capability test on Git R6 baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-evidence
+          git rev-parse HEAD | tee ci-evidence/commit.txt
+          sha256sum js/app.js js/save.js service-worker.js | tee ci-evidence/source-sha256.txt
+          python -m http.server 8765 --bind 127.0.0.1 >ci-evidence/server.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" || true' EXIT
+          for n in {1..20}; do curl -fsS http://127.0.0.1:8765/index.html >/dev/null && break; sleep 1; done
+          python -u - <<'PY' 2>&1 | tee ci-evidence/browser.log
+          import json, platform
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              browser=p.chromium.launch(headless=True)
+              print('BROWSER', browser.version, platform.platform())
+              context=browser.new_context(service_workers='allow')
+              page=context.new_page()
+              errors=[]
+              page.on('pageerror', lambda e: errors.append(str(e)))
+              response=page.goto('http://127.0.0.1:8765/', wait_until='load', timeout=30000)
+              assert response and response.ok
+              page.wait_for_selector('#petList button', state='attached', timeout=15000)
+              assert page.locator('#question').inner_text().strip()
+              assert not errors, errors
+              print('PASS actual game JavaScript and rendered pet list')
+              raw=page.evaluate("localStorage.getItem('petMathPermanent')")
+              assert raw is not None
+              assert isinstance(json.loads(raw),dict)
+              page.evaluate("localStorage.setItem('math-q-ci-probe','persisted')")
+              page.reload(wait_until='load')
+              assert page.evaluate("localStorage.getItem('math-q-ci-probe')")=='persisted'
+              assert page.evaluate("localStorage.getItem('petMathPermanent')") is not None
+              print('PASS real LocalStorage persistence; game save present')
+              page.evaluate("navigator.serviceWorker.ready")
+              page.wait_for_function("navigator.serviceWorker.controller !== null", timeout=15000)
+              print('PASS Service Worker active and controlling page')
+              caches=page.evaluate("async () => Object.fromEntries(await Promise.all((await caches.keys()).map(async k=>[k,(await (await caches.open(k)).keys()).map(r=>r.url)])))")
+              print('CACHE CONTENTS',json.dumps(caches,ensure_ascii=False))
+              assert 'pet-math-v13' in caches
+              for path in ['index.html','js/app.js','js/save.js']:
+                  assert any(u.endswith('/'+path) for u in caches['pet-math-v13']),path
+              print('PASS actual Cache Storage')
+              context.set_offline(True)
+              page.reload(wait_until='load',timeout=30000)
+              page.wait_for_selector('#petList button',state='attached',timeout=15000)
+              assert page.evaluate("localStorage.getItem('math-q-ci-probe')")=='persisted'
+              assert not errors,errors
+              print('PASS offline reload and persistent storage')
+              page.screenshot(path='ci-evidence/offline.png')
+              browser.close()
+          PY
+      - name: Preserve logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: math-q-ci-001-r6-smoke
+          path: ci-evidence/
+          retention-days: 7
+          if-no-files-found: warn
