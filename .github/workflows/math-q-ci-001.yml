@@ -2,7 +2,7 @@ name: Math-Q CI 002 R7 candidate regression
 on:
   push:
     branches: [test/math-q-browser]
-    paths: [math-q-r7-candidate.zip]
+    paths: [math-q-r7-candidate.zip, .github/workflows/math-q-ci-001.yml]
 permissions:
   contents: read
 jobs:
@@ -30,6 +30,7 @@ jobs:
       - name: Run original and candidate safety suites independently
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           src="$PWD/ci-input/candidate"
           testdir="$PWD/ci-input/tests"
