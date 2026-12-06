@@ -1,0 +1,177 @@
+name: Math-Q CI 003 focused safety and multi-tab
+on:
+  push:
+    branches: [test/math-q-browser]
+    paths: [.github/workflows/math-q-ci-003.yml]
+permissions:
+  contents: read
+jobs:
+  focused-safety:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify frozen input
+        run: |
+          mkdir -p ci-evidence ci-input
+          git rev-parse HEAD | tee ci-evidence/commit.txt
+          echo '9e59fa93f7dfd1da79ab1eeb010c0f660fb37d4c2ebd27653fd845fd993f13f4  math-q-r7-candidate.zip' | sha256sum -c | tee ci-evidence/archive-integrity.txt
+          unzip -q math-q-r7-candidate.zip -d ci-input
+          (cd ci-input && sha256sum -c SHA256SUMS.txt) | tee ci-evidence/source-integrity.txt
+      - name: Install browser
+        run: |
+          python -m pip install playwright==1.52.0
+          python -m playwright install --with-deps chromium
+      - name: Focused HTTP browser tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m http.server 8765 --bind 127.0.0.1 --directory ci-input/candidate >ci-evidence/server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for n in {1..20}; do curl -fsS http://127.0.0.1:8765/index.html >/dev/null && break; sleep 1; done
+          cat > ci-evidence/focused.py <<'PY'
+          import pathlib, sys
+          sys.path.insert(0, str(pathlib.Path('ci-input/tests').resolve()))
+          # Reuse original HTTP harness definitions, not its execution block.
+          harness=pathlib.Path('ci-input/tests/verify_policy_http_ci.py').read_text(encoding='utf-8')
+          marker='\nwith sync_playwright() as p:'
+          assert harness.count(marker)==1
+          exec(compile(harness.split(marker)[0], 'frozen-http-harness', 'exec'))
+          IMG='<img src=x onerror="window.__pwned=(window.__pwned||0)+1">'
+          def exact_import(b, name, mutate, wrapped=True):
+              t=Page(b,seed3(good_state()))
+              try:
+                  t.ready()
+                  before=t.snap(); before_ui=t.p.locator('#coins').inner_text()
+                  s=good_state(); mutate(s)
+                  t.p.locator('#importSaveFile').set_input_files({'name':'legacy-case.json','mimeType':'application/json','buffer':raw(wrap(s) if wrapped else {'state':s}).encode()})
+                  t.p.wait_for_function("document.getElementById('importSaveFile').value === ''")
+                  assert any(k=='alert' and '匯入失敗' in v for k,v in t.alerts),t.alerts
+                  assert not any(k=='confirm' for k,v in t.alerts),t.alerts
+                  assert t.snap()==before and t.p.locator('#coins').inner_text()==before_ui
+                  assert not t.errors and t.p.evaluate("()=>!window.__pwned && !document.querySelector('img[src=x]')")
+              finally:t.close()
+          def poison_stop(b):
+              s=good_state(pet='evil',coins='x',pets=[1],recent=[None,{'correct':True,'time':2}])
+              s['daily'].update(date='2026-12-06',answered=IMG,maxCombo=IMG)
+              s['inventory']['carrot']=IMG
+              s['typeStats']={'g3_mul':{'correct':1,'total':IMG,'time':IMG}}
+              seed={PRIMARY:json.dumps(s)}
+              t=Page(b,seed)
+              try:
+                  assert '停止啟動' in t.p.locator('body').inner_text()
+                  assert t.p.evaluate("()=>!window.__pwned && !document.querySelector('img[src=x]')")
+                  assert not t.errors,t.errors
+                  expected={PRIMARY:seed[PRIMARY],BACKUP:None,DAILYB:None}
+                  assert t.snap()==expected
+                  t.p.reload(); t.p.wait_for_timeout(100)
+                  assert '停止啟動' in t.p.locator('body').inner_text() and t.snap()==expected
+              finally:t.close()
+          def six(s):
+              d=1
+              for _ in range(6):d={'a':d}
+              s['n6']=d
+          def recover(b):
+              seed=seed3(good_state(coins=876)); seed[PRIMARY]='{broken'
+              t=Page(b,seed)
+              try:
+                  t.ready()
+                  assert t.primary()['coins']==876
+                  assert t.snap()[BACKUP]==seed[BACKUP]
+                  t.p.reload();t.ready()
+                  assert t.primary()['coins']==876
+              finally:t.close()
+          def no_backup(b):
+              seed={PRIMARY:'{broken',BACKUP:'[1]',DAILYB:'{}'}
+              t=Page(b,seed)
+              try:
+                  assert '停止啟動' in t.p.locator('body').inner_text()
+                  assert t.snap()==seed and not t.errors
+              finally:t.close()
+          def partial_write(b,fail_restore):
+              t=Page(b,seed3(good_state()))
+              try:
+                  t.ready();before=t.snap()
+                  t.p.evaluate("""failRestore=>{const orig=Storage.prototype.setItem;window.__origSet=orig;let injected=false;Storage.prototype.setItem=function(k,v){if(k==='petMathPermanent'&&!injected&&String(v).includes('IMPORTMARK')){orig.call(this,k,v);injected=true;throw new DOMException('after primary write','QuotaExceededError')}if(injected&&failRestore&&k==='petMathPermanent')throw new DOMException('restore denied','QuotaExceededError');return orig.call(this,k,v)}}""",fail_restore)
+                  try:t.imp(good_state(coins=424242,player={'name':'IMPORTMARK','createdAt':'','updatedAt':''}))
+                  finally:t.p.evaluate('()=>{Storage.prototype.setItem=window.__origSet}')
+                  alerts=[v for k,v in t.alerts if k=='alert']
+                  if fail_restore:
+                      assert any('還原未完成或無法確認' in v for v in alerts) and not any('已確認還原' in v for v in alerts),alerts
+                      assert t.snap()[PRIMARY]!=before[PRIMARY]
+                  else:
+                      assert any('已確認還原' in v for v in alerts),alerts
+                      assert t.snap()==before
+                  print('DETAIL partial write, restore blocked=',fail_restore,'alerts=',alerts,flush=True)
+              finally:t.close()
+          def second(t):
+              p=t.ctx.new_page(); errors=[];p.on('pageerror',lambda e:errors.append(str(e)));p.on('dialog',lambda d:d.accept())
+              p.goto(BASE+'/index.html',wait_until='load');p.locator('#petList button').first.wait_for(state='attached')
+              return p,errors
+          def rename(p,name):
+              p.locator('#petNameInput').fill(name);p.locator('#saveName').evaluate('(e)=>e.click()')
+          def concurrent_lost_update(b):
+              t=Page(b,seed3(good_state()))
+              try:
+                  t.ready(); q,err=second(t)
+                  t.imp(good_state(coins=1234)); assert t.primary()['coins']==1234,t.alerts
+                  rename(q,'TabB')
+                  current=t.primary()
+                  print('DETAIL A import coins=1234; B rename; persisted coins=',current['coins'],'name=',current['pets']['cat']['name'],'errors=',err,flush=True)
+                  assert current['coins']==1234 and current['pets']['cat']['name']=='TabB','lost update between two tabs'
+              finally:t.close()
+          def concurrent_abnormal(b):
+              t=Page(b,seed3(good_state()))
+              try:
+                  t.ready();q,err=second(t)
+                  state=good_state();unknown_pet(state)
+                  q.evaluate('(s)=>localStorage.setItem("petMathPermanent",s)',raw(state))
+                  before=t.snap();rename(t.p,'TabA')
+                  print('DETAIL stale tab abnormal save preserved=',t.snap()==before,'errors=',t.errors,flush=True)
+                  assert t.snap()==before,'stale live tab overwrote protected abnormal save'
+              finally:t.close()
+          def concurrent_future(b):
+              t=Page(b,seed3(good_state()))
+              try:
+                  t.ready();q,err=second(t)
+                  state=good_state(storageVersion=14)
+                  q.evaluate('(s)=>localStorage.setItem("petMathPermanent",s)',raw(state))
+                  before=t.snap();rename(t.p,'TabA')
+                  print('DETAIL future save preserved=',t.snap()==before,'errors=',t.errors,flush=True)
+                  assert t.snap()==before,'stale tab downgraded future save'
+              finally:t.close()
+          with sync_playwright() as p:
+              b=p.chromium.launch(headless=True)
+              print('BROWSER',b.version,'real HTTP, SW blocked; synthetic fixtures')
+              record('C01 exact legacy inconsistent statistics',lambda:exact_import(b,'stats',lambda s:s.update(typeStats={'g3_mul':{'correct':50,'total':10,'time':5}})))
+              record('C02 exact legacy unknown pet',lambda:exact_import(b,'pet',lambda s:s['pets'].update({'hacker':{'hunger':1},'__proto__':{'x':1}})))
+              record('C03 exact legacy unknown item',lambda:exact_import(b,'item',lambda s:s['inventory'].update({'poison':9,'<b>':1})))
+              record('C04 exact legacy unknown type',lambda:exact_import(b,'type',lambda s:s['typeStats'].update({'g99_evil':{'correct':1,'total':1,'time':1},'<img>':{'correct':1,'total':1,'time':1}})))
+              def malicious(s):
+                  s['inventory'][IMG]=1;s['typeStats']={IMG:{'correct':1,'total':1,'time':1}};s['pets'][IMG]={'hunger':1};s['currentType']=IMG
+              record('C05 exact legacy malicious identifiers',lambda:exact_import(b,'html',malicious))
+              record('C06 exact poisoned local storage stop and reload zero write',lambda:poison_stop(b))
+              record('C07 exact six level unknown nesting',lambda:exact_import(b,'depth',six,False))
+              record('R01 corrupt primary fallback preserves good backup',lambda:recover(b))
+              record('R02 all invalid saves stop with zero writes',lambda:no_backup(b))
+              record('R03 partial primary write then verified restore',lambda:partial_write(b,False))
+              record('R04 partial primary write with restore denied truthful warning',lambda:partial_write(b,True))
+              record('M01 two tabs import then stale rename preserve both',lambda:concurrent_lost_update(b))
+              record('M02 active stale tab preserves externally changed abnormal save',lambda:concurrent_abnormal(b))
+              record('M03 stale tab cannot downgrade future save',lambda:concurrent_future(b))
+              b.close()
+          print('SUMMARY: total=%d pass=%d fail=%d'%(len(RESULTS),sum(RESULTS),len(RESULTS)-sum(RESULTS)),flush=True)
+          sys.exit(0 if all(RESULTS) and len(RESULTS)==14 else 1)
+          PY
+          python -u ci-evidence/focused.py 2>&1 | tee ci-evidence/focused.log
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: math-q-ci-003-focused-safety
+          path: ci-evidence/
+          retention-days: 7
+          if-no-files-found: warn
