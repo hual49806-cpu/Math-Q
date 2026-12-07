@@ -1,0 +1,144 @@
+name: Math-Q CI 007 strict PWA lifecycle recheck
+on:
+  push:
+    branches: [test/math-q-browser]
+    paths: [.github/workflows/math-q-ci-007.yml]
+permissions:
+  contents: read
+jobs:
+  pwa-recheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify frozen R8 candidate
+        run: |
+          set -euo pipefail
+          mkdir -p ci-evidence ci-input
+          git rev-parse HEAD | tee ci-evidence/commit.txt
+          echo '280e21e6a66a1100bb8f282c6bd280ba68ab6114b2c514bd53aaab2fd0e1683a  math-q-v14-r8-r1-candidate.zip' | sha256sum -c | tee ci-evidence/archive-integrity.txt
+          unzip -q math-q-v14-r8-r1-candidate.zip -d ci-input
+          (cd ci-input && sha256sum -c SHA256SUMS.txt) | tee ci-evidence/source-integrity.txt
+      - name: Install browser
+        run: |
+          python -m pip install playwright==1.52.0
+          python -m playwright install --with-deps chromium
+      - name: Strict lifecycle and all ten PWA tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > ci-evidence/recheck.py <<'PY'
+          import pathlib, sys, json, time
+          src=pathlib.Path('ci-input/tests/verify_pwa_r8.py').resolve()
+          source=src.read_text(encoding='utf-8')
+          marker='\nwith sync_playwright() as pw:'
+          assert source.count(marker)==1
+          __file__=str(src)
+          exec(compile(source.split(marker)[0],str(src),'exec'))
+          
+          # Explicit synchronous Python loop; evaluate resolves the JS promise on every iteration.
+          def state(p):
+           return p.evaluate("""async()=>{const r=await navigator.serviceWorker.getRegistration('/math/');const w=x=>x?{state:x.state,url:x.scriptURL}:null;return {url:location.href,scope:r?.scope,installing:w(r?.installing),waiting:w(r?.waiting),active:w(r?.active),controller:w(navigator.serviceWorker.controller),status:document.getElementById('mqPwaStatus')?.textContent}}""")
+          def poll(p,label,predicate,seconds=20):
+           until=time.monotonic()+seconds
+           while time.monotonic()<until:
+            s=state(p)
+            if predicate(s):
+             print('STATE',label,json.dumps(s,ensure_ascii=False),flush=True)
+             return s
+            p.wait_for_timeout(100)
+           raise AssertionError(label+' timeout: '+json.dumps(state(p),ensure_ascii=False))
+          def activated(p):
+           return poll(p,'actually activated',lambda s:s['active'] is not None and s['active']['state']=='activated' and s['installing'] is None and s['waiting'] is None)
+          def controlled(p):
+           return poll(p,'actually controlled',lambda s:s['controller'] is not None and s['controller']['state']=='activated')
+          def wait_waiting(p):
+           return poll(p,'actually waiting',lambda s:s['waiting'] is not None and s['waiting']['state']=='installed' and s['installing'] is None)
+          def reply(p):
+           return p.evaluate("""async()=>{let w=navigator.serviceWorker.controller;if(!w)return null;return await new Promise(resolve=>{let c=new MessageChannel();let timer=setTimeout(()=>resolve(null),2000);c.port1.onmessage=e=>{clearTimeout(timer);resolve(e.data)};w.postMessage({type:'MQ_RELEASE'},[c.port2])})}""")
+          def install(p):
+           p.goto(URL);ready(p);activated(p)
+           p.reload();ready(p);controlled(p)
+           if MODE['root']=='candidate' and not MODE['override']:
+            response=reply(p);assert response and response['release']==RELEASE,response
+            print('DETAIL active release',response,flush=True)
+          
+          def delta(a,b,path=''):
+           if type(a)!=type(b):return [(path,a,b)]
+           if isinstance(a,dict):
+            out=[]
+            for k in sorted(a.keys()|b.keys()):
+             name=path+'.'+k if path else k
+             if k not in a or k not in b:out.append((name,a.get(k,'<MISSING>'),b.get(k,'<MISSING>')))
+             else:out.extend(delta(a[k],b[k],name))
+            return out
+           if isinstance(a,list):
+            if len(a)!=len(b):return [(path,a,b)]
+            return [d for i,(x,y) in enumerate(zip(a,b)) for d in delta(x,y,path+'['+str(i)+']')]
+           return [] if a==b else [(path,a,b)]
+          def diff_slots(label,before,after):
+           for k in KEYS:
+            a,b=before[k],after[k]
+            print('DIFF',label,k,'bytes_equal=',a==b,'fields=',json.dumps(delta(json.loads(a) if a else None,json.loads(b) if b else None),ensure_ascii=False),flush=True)
+          def boot_only(label,before,after):
+           diff_slots(label,before,after)
+           assert all(before[k] is not None and after[k] is not None for k in KEYS)
+           changes=delta(json.loads(before[KEYS[0]]),json.loads(after[KEYS[0]]))
+           assert all(path=='updatedAt' for path,_,_ in changes),changes
+           assert after[KEYS[1]]==before[KEYS[0]],'backup must equal pre-boot primary bytes'
+           assert after[KEYS[2]]==before[KEYS[2]],'same-day daily backup changed'
+          def test_upgrade_checked(b):
+           mode('baseline');c,p=setup(b)
+           try:
+            install(p);assert 'pet-math-v13' in cacheinfo(p)
+            if p.locator('#playerModal').is_visible():
+             p.locator('#playerNameInput').fill('CI Synthetic');p.locator('#savePlayerName').click()
+            q=c.new_page();q.goto(URL);ready(q);controlled(q)
+            p.evaluate("async()=>{await(await caches.open('other-app-v1')).put('/outside-data',new Response('KEEP'))}")
+            before=snap(p);assert all(before[k] is not None for k in KEYS)
+            mode();update(p);wait_waiting(p)
+            diff_slots('install while both old tabs open',before,snap(p));assert snap(p)==before
+            assert p.locator('meta[name=mq-release]').count()==0 and q.locator('meta[name=mq-release]').count()==0
+            p.reload();ready(p);assert p.locator('meta[name=mq-release]').count()==0
+            after_reload=snap(p);boot_only('legacy reload',before,after_reload)
+            p.goto(BASE+'/outside');q.close();activated(p)
+            diff_slots('activation without gameplay',after_reload,snap(p));assert snap(p)==after_reload
+            p.goto(URL);ready(p);controlled(p);assert_pair(p);response=reply(p);assert response and response['release']==RELEASE
+            assert 'other-app-v1' in cacheinfo(p) and 'pet-math-v13' in cacheinfo(p)
+            assert p.evaluate("async()=>await(await(await caches.open('other-app-v1')).match('/outside-data')).text()")=='KEEP'
+            boot_only('new release first boot',after_reload,snap(p))
+           finally:c.close()
+          
+          def test_failed_upgrade_checked(b,kind):
+           mode('baseline');c,p=setup(b)
+           try:
+            install(p);before=snap(p)
+            path=PREFIX+'js/app.js';payload=(404,'text/plain',b'not found') if kind=='404' else (200,'text/html',b'<html>oops</html>') if kind=='wrong-type' else (200,'text/javascript',b'// truncated')
+            # Observe the attempted new worker through terminal redundant state, not merely absence of waiting.
+            p.evaluate("""async()=>{const r=await navigator.serviceWorker.getRegistration();window.__mqUpdateStates=[];r.addEventListener('updatefound',()=>{const w=r.installing;if(!w)return;const note=()=>window.__mqUpdateStates.push(w.state);note();w.addEventListener('statechange',note)})}""")
+            mode(override={path:payload});update(p)
+            p.wait_for_function("window.__mqUpdateStates.includes('redundant')",timeout=20000)
+            print('DETAIL rejected worker states',kind,p.evaluate('window.__mqUpdateStates'),flush=True)
+            assert '/math/'+path in MODE['requests'],MODE['requests']
+            activated(p);controlled(p)
+            assert not any(k.startswith('math-q-release:') for k in cacheinfo(p));assert 'pet-math-v13' in cacheinfo(p)
+            assert snap(p)==before;c.set_offline(True);p.reload();ready(p);assert p.locator('meta[name=mq-release]').count()==0
+           finally:c.close()
+          
+          with sync_playwright() as pw:
+           b=pw.chromium.launch(headless=True);print('BROWSER',b.version,BASE,flush=True)
+           for name,fn in [('T01 initial verified install',test_initial),('T02/T06/T07/T09 legacy upgrade and storage',test_upgrade_checked),('T03 old save mixed with new app',lambda b:test_mixed(b,'save')),('T03 old app mixed with new save',lambda b:test_mixed(b,'app')),('T04 offline reload reopen missing asset',test_offline),('T05 update 404',lambda b:test_failed_upgrade_checked(b,'404')),('T05 update wrong MIME',lambda b:test_failed_upgrade_checked(b,'wrong-type')),('T05 update truncated bytes',lambda b:test_failed_upgrade_checked(b,'truncated')),('T07 scope and independent cache',test_scope),('T08 wrong MIME and corrupt cache',test_mime)]:report(name,lambda fn=fn:fn(b))
+           b.close()
+          server.shutdown();print(f'SUMMARY: total={len(results)} pass={sum(results)} fail={len(results)-sum(results)}');sys.exit(0 if len(results)==10 and all(results) else 1)
+          PY
+          timeout 420s python -u ci-evidence/recheck.py 2>&1 | tee ci-evidence/recheck.log
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: math-q-ci-007-r8-strict-recheck
+          path: ci-evidence/
+          retention-days: 7
+          if-no-files-found: warn
