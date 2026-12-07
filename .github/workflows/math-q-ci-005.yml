@@ -2,7 +2,7 @@ name: Math-Q CI 005 product R8 PWA candidate
 on:
   push:
     branches: [test/math-q-browser]
-    paths: [math-q-v14-r8-r1-candidate.zip]
+    paths: [math-q-v14-r8-r1-candidate.zip, .github/workflows/math-q-ci-005.yml]
 permissions:
   contents: read
 jobs:
@@ -76,17 +76,7 @@ jobs:
           timeout 420s python -u "$tests/verify_pwa_r8.py" 2>&1 | tee "$logs/verify_pwa_r8.log"
           code=${PIPESTATUS[0]}
           printf 'verify_pwa_r8\t%s\n' "$code" >> "$logs/status.tsv"
-          if [ "$code" -ne 0 ] || ! grep -Eq '^SUMMARY: total=10 pass=10 fail=0
-          exit "$result"
-      - name: Preserve original evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: math-q-ci-005-r8-pwa-regression
-          path: ci-evidence/
-          retention-days: 7
-          if-no-files-found: warn
- "$logs/verify_pwa_r8.log"; then result=1; fi
+          if [ "$code" -ne 0 ] || ! grep -Eq '^SUMMARY: total=10 pass=10 fail=0$' "$logs/verify_pwa_r8.log"; then result=1; fi
           cat "$logs/status.tsv"
           exit "$result"
       - name: Preserve original evidence
