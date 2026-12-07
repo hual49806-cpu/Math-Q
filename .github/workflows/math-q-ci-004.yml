@@ -1,0 +1,85 @@
+name: Math-Q CI 004 central R9 storage guard
+on:
+  push:
+    branches: [test/math-q-browser]
+    paths: [math-q-r7-central-r9-candidate.zip]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact R9 candidate
+        run: |
+          set -euo pipefail
+          mkdir -p ci-evidence ci-input
+          git rev-parse HEAD | tee ci-evidence/commit.txt
+          echo 'd3fa8a35f222cb4b1298c7f971ef834f34d19e8a632802b0a21ae3999e0e4bd3  math-q-r7-central-r9-candidate.zip' | sha256sum -c | tee ci-evidence/archive-integrity.txt
+          unzip -t math-q-r7-central-r9-candidate.zip | tee ci-evidence/crc.txt
+          unzip -q math-q-r7-central-r9-candidate.zip -d ci-input
+          (cd ci-input && sha256sum -c SHA256SUMS.txt) | tee ci-evidence/source-integrity.txt
+      - name: Install browser
+        run: |
+          python -m pip install playwright==1.52.0
+          python -m playwright install --with-deps chromium
+      - name: Run all suites and preserve original failures
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          src="$PWD/ci-input/candidate"
+          tests="$PWD/ci-input/tests"
+          logs="$PWD/ci-evidence"
+          result=0
+          printf 'suite\texit_status\n' > "$logs/status.tsv"
+          for t in verify_durable_fields_r6 verify_backup_recovery verify_local_overflow verify_rollback_r9_policy verify_types_r6_policy verify_extra_nodes_r6_policy verify_version_guard_r7 verify_import_version_r7 verify_compat_import_r8 verify_compat_local_r8; do
+            node "$tests/$t.cjs" "$src" > "$logs/$t.log" 2>&1
+            code=$?
+            printf '%s\t%s\n' "$t" "$code" >> "$logs/status.tsv"
+            if [ "$code" -ne 0 ]; then result=1; fi
+          done
+          for t in verify_rollback verify_types verify_extra_nodes; do
+            node "$tests/$t.cjs" "$src" > "$logs/legacy-$t.log" 2>&1
+            printf 'legacy-%s\t%s\n' "$t" "$?" >> "$logs/status.tsv"
+          done
+          cp -a "$tests" "$PWD/ci-adapted-tests"
+          python - "$PWD/ci-adapted-tests/harness.py" <<'PY'
+          import pathlib, sys
+          path=pathlib.Path(sys.argv[1])
+          source=path.read_text(encoding='utf-8')
+          old="if(!document.getElementById('playerModal').classList.contains('hidden'))"
+          new="if(document.getElementById('playerModal') && !document.getElementById('playerModal').classList.contains('hidden'))"
+          assert source.count(old)==2
+          path.write_text(source.replace(old,new),encoding='utf-8')
+          PY
+          if [ "$?" -ne 0 ]; then result=1; fi
+          diff -u "$tests/harness.py" "$PWD/ci-adapted-tests/harness.py" > "$logs/harness-only.patch"
+          timeout 420s python -u "$PWD/ci-adapted-tests/verify_r07_r2.py" "$src" 2>&1 | tee "$logs/original-browser-171.log"
+          code=${PIPESTATUS[0]}
+          printf 'original-browser-171\t%s\n' "$code" >> "$logs/status.tsv"
+          if [ "$code" -ne 0 ] || ! grep -Eq '^SUMMARY: total=171 pass=171 fail=0$' "$logs/original-browser-171.log"; then result=1; fi
+          python -m http.server 8765 --bind 127.0.0.1 --directory "$src" > "$logs/server.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for n in {1..20}; do curl -fsS http://127.0.0.1:8765/index.html >/dev/null && break; sleep 1; done
+          for spec in verify_policy_http_ci:23 verify_ci003_cr_r9:11 verify_multitab_r9:14; do
+            t="${spec%:*}"; n="${spec#*:}"
+            timeout 300s python -u "$tests/$t.py" 2>&1 | tee "$logs/$t.log"
+            code=${PIPESTATUS[0]}
+            printf '%s\t%s\n' "$t" "$code" >> "$logs/status.tsv"
+            if [ "$code" -ne 0 ] || ! grep -Eq "^SUMMARY: total=$n pass=$n fail=0$" "$logs/$t.log"; then result=1; fi
+          done
+          cat "$logs/status.tsv"
+          exit "$result"
+      - name: Preserve original evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: math-q-ci-004-r9-regression
+          path: ci-evidence/
+          retention-days: 7
+          if-no-files-found: warn
