@@ -1,0 +1,116 @@
+name: Math-Q CI 012 independent cache control experiments
+on:
+  push:
+    branches: [test/math-q-browser]
+    paths: [.github/workflows/math-q-ci-012.yml]
+permissions:
+  contents: read
+jobs:
+  cross-browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [webkit, chromium]
+    env:
+      MQ_ENGINE: ${{ matrix.engine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 66ce995bd4cccd95f49f0389f5328b61ec512c0a
+          path: official-v13-source
+          persist-credentials: false
+      - name: Verify frozen candidate and actual official baseline
+        run: |
+          set -euo pipefail
+          mkdir -p ci-evidence ci-input/official-v13
+          git rev-parse HEAD | tee ci-evidence/commit.txt
+          echo '6c5abccdea2fb16ed7a103453d86c8c6e4ae0e705c22154a361a67cdc32c7e59  math-q-v14-r9-r1-candidate.zip' | sha256sum -c | tee ci-evidence/archive-integrity.txt
+          unzip -q math-q-v14-r9-r1-candidate.zip -d ci-input
+          (cd ci-input && sha256sum -c SHA256SUMS.txt) | tee ci-evidence/source-integrity.txt
+          test "$(git -C official-v13-source rev-parse HEAD)" = 66ce995bd4cccd95f49f0389f5328b61ec512c0a
+          git -C official-v13-source rev-parse HEAD | tee ci-evidence/official-v13-commit.txt
+          git -C official-v13-source archive HEAD | tar -x -C ci-input/official-v13
+          (cd ci-input/official-v13 && find . -type f -print0 | sort -z | xargs -0 sha256sum) > ci-evidence/official-v13-sha256.txt
+      - name: Install browser
+        run: |
+          python -m pip install playwright==1.52.0
+          python -m playwright install --with-deps "$MQ_ENGINE"
+      - name: Independent cache control experiments
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > ci-evidence/cache-control.py <<'PY'
+          import pathlib,sys,json,tempfile,os
+          src=pathlib.Path('ci-input/tests/verify_pwa_r9_strict.py').resolve()
+          source=src.read_text(encoding='utf-8')
+          marker='\nwith sync_playwright() as pw:'
+          assert source.count(marker)==1
+          exec(compile(source.split(marker)[0],str(src),'exec'))
+          get=Handler.do_GET
+          def probe_get(self):
+           from urllib.parse import urlsplit
+           path=urlsplit(self.path).path
+           if path in ('/math/blank','/math/noop-sw.js'):
+            data=b'<!doctype html><title>Control</title>' if path.endswith('blank') else b"self.addEventListener('install',()=>{});"
+            self.send_response(200);self.send_header('Content-Type','text/html' if path.endswith('blank') else 'text/javascript');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
+           return get(self)
+          Handler.do_GET=probe_get
+          SEED="""async()=>{const u=new URL('/outside-data',location.origin).href;for(const [k,v] of [['other-app-v1','KEEP'],['absolute-control','KEEP-ABS']]){const c=await caches.open(k);await c.put(u,new Response(v,{headers:{'Content-Type':'text/plain'}}))}}"""
+          READ="""async()=>{let o={origin:location.origin,url:location.href,all:await caches.keys(),values:{}};for(const k of ['other-app-v1','absolute-control']){if(!(await caches.has(k))){o.values[k]=null;continue}let c=await caches.open(k),r=await c.match(new URL('/outside-data',location.origin).href);o.values[k]={keys:(await c.keys()).map(x=>x.url),value:r?await r.text():null}}return o}"""
+          def probe(engine,pw,persistent,kind):
+           with tempfile.TemporaryDirectory() as d:
+            b=None
+            if persistent:c=engine.launch_persistent_context(d,headless=True,service_workers='allow')
+            else:b=engine.launch(headless=True);c=b.new_context(service_workers='allow')
+            try:
+             mode();p=c.new_page();p.goto(BASE+'/outside')
+             errors=[];p.on('pageerror',lambda e:errors.append(str(e)))
+             p.evaluate(SEED)
+             snapshots=[]
+             def capture(label):
+              result=p.evaluate(READ);snapshots.append((label,result))
+              print('CACHE',persistent,kind,label,json.dumps(result),flush=True)
+             capture('seed')
+             p.goto(URL if kind=='product' else BASE+'/math/blank')
+             if kind=='product':ready(p)
+             capture('after navigation')
+             if kind=='noop':
+              p.evaluate("async()=>{await navigator.serviceWorker.register('/math/noop-sw.js',{scope:'/math/'})}")
+              activated(p)
+             if kind=='product':activated(p)
+             capture('after activation or control')
+             p.reload()
+             if kind=='product':ready(p);controlled(p);assert_pair(p);assert reply(p)['release']==RELEASE
+             if kind=='noop':controlled(p)
+             capture('after reload')
+             p.goto(BASE+'/outside');capture('return outside')
+             expected=snapshots[0][1]['values']
+             assert all(expected[k] and expected[k]['value']==v for k,v in [('other-app-v1','KEEP'),('absolute-control','KEEP-ABS')]),expected
+             assert all(s['values']==expected for _,s in snapshots),[(n,s['values']) for n,s in snapshots]
+             assert not errors,errors
+            finally:
+             c.close()
+             if b:b.close()
+          with sync_playwright() as pw:
+           engine=getattr(pw,os.environ['MQ_ENGINE'])
+           for persistent in (False,True):
+            for kind in ('blank','noop','product'):
+             report(('persistent' if persistent else 'ephemeral')+' '+kind,lambda p=persistent,k=kind:probe(engine,pw,p,k))
+          server.shutdown()
+          print(f'SUMMARY: total={len(results)} pass={sum(results)} fail={len(results)-sum(results)}',flush=True)
+          sys.exit(0 if len(results)==6 and all(results) else 1)
+          PY
+          timeout 300s python -u ci-evidence/cache-control.py 2>&1 | tee ci-evidence/cache-control.log
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: math-q-ci-012-${{ matrix.engine }}
+          path: ci-evidence/
+          retention-days: 7
+          if-no-files-found: warn
