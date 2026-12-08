@@ -153,6 +153,11 @@ jobs:
             printf '%s\t%s\n' "$name" "$code" >> ci-evidence/status.tsv
             if [ "$code" -ne 0 ] || ! grep -Fq "SUMMARY: total=$count pass=$count fail=0" "ci-evidence/$name.log"; then result=1; fi
           }
+          python -m http.server 8765 --bind 127.0.0.1 --directory "$PWD/ci-input/candidate" > ci-evidence/server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for n in {1..20}; do curl -fsS http://127.0.0.1:8765/index.html >/dev/null && break; sleep 1; done
+          if ! curl -fsS http://127.0.0.1:8765/index.html >/dev/null; then echo 'BLOCKED: HTTP fixture server unavailable'; exit 1; fi
           run_case policy ci-input/cross-tests/verify_policy_http_ci.py 23
           run_case recovery ci-input/cross-tests/verify_ci003_cr_r9.py 11
           run_case multitab ci-input/cross-tests/verify_multitab_r9.py 14
