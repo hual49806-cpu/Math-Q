@@ -1,0 +1,53 @@
+name: Math-Q CI 014 verify public release
+on:
+  push:
+    branches: [test/math-q-browser]
+    paths: [.github/workflows/math-q-ci-014.yml]
+permissions:
+  contents: read
+jobs:
+  public-verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify public HTTPS assets against exact frozen candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-input ci-evidence
+          echo '6c5abccdea2fb16ed7a103453d86c8c6e4ae0e705c22154a361a67cdc32c7e59  math-q-v14-r9-r1-candidate.zip' | sha256sum -c
+          unzip -q math-q-v14-r9-r1-candidate.zip -d ci-input
+          (cd ci-input && sha256sum -c SHA256SUMS.txt)
+          python - <<'PY' | tee ci-evidence/public-verify.log
+          import pathlib,hashlib,urllib.request,urllib.error,time,sys
+          base='https://hual49806-cpu.github.io/Math-Q/'
+          root=pathlib.Path('ci-input/candidate')
+          files=['index.html','service-worker.js','releases/mq-v14-r9-r1/css/style.css','releases/mq-v14-r9-r1/js/save.js','releases/mq-v14-r9-r1/js/app.js','releases/mq-v14-r9-r1/js/pwa.js','releases/mq-v14-r9-r1/manifest.webmanifest','releases/mq-v14-r9-r1/icon-192.svg','releases/mq-v14-r9-r1/icon-512.svg']
+          for attempt in range(3):
+              passed=0
+              for name in files:
+                  want=hashlib.sha256((root/name).read_bytes()).hexdigest()
+                  try:
+                      req=urllib.request.Request(base+name,headers={'Cache-Control':'no-cache','User-Agent':'Math-Q release verification'})
+                      with urllib.request.urlopen(req,timeout=12) as r:
+                          got=hashlib.sha256(r.read()).hexdigest()
+                          ok=r.status==200 and r.url==base+name and got==want
+                          print('PASS' if ok else 'FAIL',name,r.status,r.url,got,want,flush=True)
+                          passed+=ok
+                  except Exception as e:
+                      print('FAIL',name,repr(e),flush=True)
+              print(f'SUMMARY: total={len(files)} pass={passed} fail={len(files)-passed}',flush=True)
+              if passed==len(files):sys.exit(0)
+              if attempt<2:time.sleep(15)
+          sys.exit(1)
+          PY
+      - name: Preserve public verification
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: math-q-ci-014-public-release
+          path: ci-evidence/
+          retention-days: 7
