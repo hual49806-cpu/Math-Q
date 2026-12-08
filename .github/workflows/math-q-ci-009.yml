@@ -44,7 +44,6 @@ jobs:
           marker='\nwith sync_playwright() as pw:'
           assert strict.count(marker)==1
           exec(compile(strict.split(marker)[0],str(src.with_name('verify_pwa_r9_strict.py')),'exec'))
-          from playwright.sync_api import devices
           
           def store(p):
            return p.evaluate("()=>Object.fromEntries(Object.keys(localStorage).sort().map(k=>[k,localStorage.getItem(k)]))")
@@ -114,6 +113,7 @@ jobs:
            finally:c.close()
           
           with sync_playwright() as pw:
+           devices=pw.devices
            b=pw.chromium.launch(headless=True)
            print('BROWSER',b.version,'official V13 exact git commit; all synthetic game data')
            for mobile in (False,True):
