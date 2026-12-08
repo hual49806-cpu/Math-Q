@@ -1,0 +1,152 @@
+name: Math-Q CI 011 WebKit isolation diagnostics
+on:
+  push:
+    branches: [test/math-q-browser]
+    paths: [.github/workflows/math-q-ci-011.yml]
+permissions:
+  contents: read
+jobs:
+  cross-browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [webkit]
+    env:
+      MQ_ENGINE: ${{ matrix.engine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 66ce995bd4cccd95f49f0389f5328b61ec512c0a
+          path: official-v13-source
+          persist-credentials: false
+      - name: Verify frozen candidate and actual official baseline
+        run: |
+          set -euo pipefail
+          mkdir -p ci-evidence ci-input/official-v13
+          git rev-parse HEAD | tee ci-evidence/commit.txt
+          echo '6c5abccdea2fb16ed7a103453d86c8c6e4ae0e705c22154a361a67cdc32c7e59  math-q-v14-r9-r1-candidate.zip' | sha256sum -c | tee ci-evidence/archive-integrity.txt
+          unzip -q math-q-v14-r9-r1-candidate.zip -d ci-input
+          (cd ci-input && sha256sum -c SHA256SUMS.txt) | tee ci-evidence/source-integrity.txt
+          test "$(git -C official-v13-source rev-parse HEAD)" = 66ce995bd4cccd95f49f0389f5328b61ec512c0a
+          git -C official-v13-source rev-parse HEAD | tee ci-evidence/official-v13-commit.txt
+          git -C official-v13-source archive HEAD | tar -x -C ci-input/official-v13
+          (cd ci-input/official-v13 && find . -type f -print0 | sort -z | xargs -0 sha256sum) > ci-evidence/official-v13-sha256.txt
+      - name: Install browser
+        run: |
+          python -m pip install playwright==1.52.0
+          python -m playwright install --with-deps "$MQ_ENGINE"
+      - name: Diagnose WebKit without product edits
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp -a ci-input/tests ci-input/diagnostic-tests
+          python - <<'PATCH'
+          import pathlib
+          p=pathlib.Path('ci-input/diagnostic-tests/verify_difficulty_browser_r9.py')
+          s=p.read_text()
+          old="text=p.locator('#question').inner_text();"
+          new="text=p.locator('#question').text_content();visible=p.locator('#question').inner_text();print('TEXT',repr(text),repr(visible),flush=True);assert ' '.join(text.split())==' '.join(visible.split()),(text,visible);"
+          assert s.count(old)==1 and s.count('p.chromium.launch(')==1
+          p.write_text(s.replace(old,new).replace('p.chromium.launch(','p.webkit.launch('))
+          PATCH
+          diff -ru ci-input/tests ci-input/diagnostic-tests > ci-evidence/harness-text.patch || test "$?" = 1
+          python -m http.server 8765 --bind 127.0.0.1 --directory "$PWD/ci-input/candidate" > ci-evidence/server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for n in {1..20}; do curl -fsS http://127.0.0.1:8765/index.html >/dev/null && break; sleep 1; done
+          curl -fsS http://127.0.0.1:8765/index.html >/dev/null
+          cat > ci-evidence/diagnose-webkit.py <<'PY'
+          import pathlib,sys,json,time,socket,urllib.request,urllib.error
+          src=pathlib.Path('ci-input/tests/verify_pwa_r9_strict.py').resolve()
+          source=src.read_text(encoding='utf-8')
+          marker='\nwith sync_playwright() as pw:'
+          assert source.count(marker)==1
+          exec(compile(source.split(marker)[0],str(src),'exec'))
+          original_get=Handler.do_GET
+          blocked=False
+          denied=[]
+          def gated_get(self):
+           if blocked:
+            denied.append(self.path)
+            try:self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:pass
+            self.connection.close()
+            return
+           return original_get(self)
+          Handler.do_GET=gated_get
+          
+          def probe_offline(b,root,emulated):
+           global blocked
+           mode(root);c,p=setup(b)
+           try:
+            install(p)
+            if p.locator('#playerModal').is_visible():
+             p.locator('#playerNameInput').fill('CI WebKit Synthetic');p.locator('#savePlayerName').click()
+            before=snap(p)
+            print('DETAIL before offline',root,emulated,json.dumps(state(p)),json.dumps(cacheinfo(p)),flush=True)
+            if emulated:c.set_offline(True)
+            else:
+             blocked=True
+             try:
+              urllib.request.urlopen(BASE+'/outside?network-probe=1',timeout=3)
+              raise AssertionError('network still reachable')
+             except (OSError,urllib.error.URLError) as e: print('DETAIL actual server denial',repr(e),flush=True)
+            p.reload();ready(p)
+            if root=='candidate':assert_pair(p);assert reply(p)['release']==RELEASE
+            else:assert p.locator('meta[name=mq-release]').count()==0
+            assert snap(p)[KEYS[0]] is not None
+            a=json.loads(before[KEYS[0]]);z=json.loads(snap(p)[KEYS[0]])
+            assert all(k=='updatedAt' for k,_,_ in delta(a,z)),delta(a,z)
+            q=c.new_page();q.goto(URL);ready(q)
+            if root=='candidate':assert_pair(q);assert reply(q)['release']==RELEASE
+            else:assert q.locator('meta[name=mq-release]').count()==0
+            if not emulated: print('DETAIL actual denied requests',denied,flush=True)
+           finally:
+            blocked=False
+            c.close()
+          
+          def probe_scope(b):
+           mode();c,p=setup(b)
+           try:
+            result=p.evaluate("""async()=>{let c=await caches.open('other-app-v1');let u=new URL('/outside-data',location.origin).href;await c.put('/outside-data',new Response('KEEP'));return {url:u,keys:(await c.keys()).map(x=>x.url),relative:(await c.match('/outside-data'))?await(await c.match('/outside-data')).text():null,absolute:(await c.match(u))?await(await c.match(u)).text():null}}""")
+            print('DETAIL relative cache before install',json.dumps(result),flush=True)
+            p.evaluate("async()=>{let c=await caches.open('absolute-control');await c.put(new URL('/outside-data',location.origin).href,new Response('KEEP-ABS'))}")
+            install(p)
+            after=p.evaluate("""async()=>{let c=await caches.open('other-app-v1'),a=await caches.open('absolute-control'),u=new URL('/outside-data',location.origin).href;return {keys:(await c.keys()).map(x=>x.url),relative:(await c.match('/outside-data'))?await(await c.match('/outside-data')).text():null,absolute:(await c.match(u))?await(await c.match(u)).text():null,control:(await a.match(u))?await(await a.match(u)).text():null}}""")
+            print('DETAIL relative cache after install',json.dumps(after),flush=True)
+            assert after['control']=='KEEP-ABS'
+            assert result['keys']==after['keys'],'unrelated cache entry URLs changed'
+            assert result['absolute']==after['absolute'],'unrelated cache data changed'
+            assert p.evaluate("async()=>await(await fetch('/outside-data')).text()")=='outside'
+           finally:c.close()
+          with sync_playwright() as pw:
+           b=pw.webkit.launch(headless=True);print('BROWSER',b.version,BASE,flush=True)
+           for root in ['candidate','official-v13']:
+            for emulated in [True,False]:
+             report(root+' '+('Playwright offline' if emulated else 'actual network disconnect'),lambda r=root,e=emulated:probe_offline(b,r,e))
+           report('relative and absolute independent cache diagnostic',lambda:probe_scope(b))
+           b.close()
+          server.shutdown()
+          print(f'SUMMARY: total={len(results)} pass={sum(results)} fail={len(results)-sum(results)}')
+          sys.exit(0 if len(results)==5 and all(results) else 1)
+          PY
+          set +e
+          timeout 240s python -u ci-input/diagnostic-tests/verify_difficulty_browser_r9.py 2>&1 | tee ci-evidence/difficulty.log
+          code1=${PIPESTATUS[0]}
+          timeout 240s python -u ci-evidence/diagnose-webkit.py 2>&1 | tee ci-evidence/pwa-diagnostics.log
+          code2=${PIPESTATUS[0]}
+          printf 'difficulty\t%s\npwa-diagnostics\t%s\n' "$code1" "$code2" > ci-evidence/status.tsv
+          test "$code1" = 0 && test "$code2" = 0
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: math-q-ci-011-webkit-diagnostics
+          path: ci-evidence/
+          retention-days: 7
+          if-no-files-found: warn
