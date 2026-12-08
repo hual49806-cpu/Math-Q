@@ -1,0 +1,67 @@
+name: Math-Q CI 013 prepare exact V14 release
+on:
+  push:
+    branches: [test/math-q-browser]
+    paths: [.github/workflows/math-q-ci-013.yml]
+permissions:
+  contents: write
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify frozen source and prepare release commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=66ce995bd4cccd95f49f0389f5328b61ec512c0a
+          mkdir -p ci-input ci-evidence
+          echo '6c5abccdea2fb16ed7a103453d86c8c6e4ae0e705c22154a361a67cdc32c7e59  math-q-v14-r9-r1-candidate.zip' | sha256sum -c | tee ci-evidence/archive-integrity.txt
+          unzip -t math-q-v14-r9-r1-candidate.zip > ci-evidence/crc.txt
+          unzip -q math-q-v14-r9-r1-candidate.zip -d ci-input
+          (cd ci-input && sha256sum -c SHA256SUMS.txt) | tee ci-evidence/source-integrity.txt
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$base"
+          test "$(git ls-remote origin refs/heads/backup/v13-before-v14-20261208 | cut -f1)" = "$base"
+          git worktree add --detach /tmp/math-q-release "$base"
+          cp -a ci-input/candidate/. /tmp/math-q-release/
+          python - <<'PY'
+          import hashlib,pathlib
+          s=pathlib.Path('ci-input/candidate')
+          d=pathlib.Path('/tmp/math-q-release')
+          rows=[]
+          for p in sorted(s.rglob('*')):
+              if p.is_file():
+                  r=p.relative_to(s); h=hashlib.sha256(p.read_bytes()).hexdigest()
+                  assert h==hashlib.sha256((d/r).read_bytes()).hexdigest(),r
+                  rows.append(h+'  '+str(r))
+          assert len(rows)==24,len(rows)
+          pathlib.Path('ci-evidence/release-sha256.txt').write_text('\n'.join(rows)+'\n')
+          PY
+          cd /tmp/math-q-release
+          git config user.name "Nizhou Release"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --name-status | tee "$GITHUB_WORKSPACE/ci-evidence/release-diff.txt"
+          python - <<'PY'
+          import os,pathlib,subprocess
+          s=pathlib.Path(os.environ['GITHUB_WORKSPACE'])/'ci-input/candidate'
+          allowed={str(p.relative_to(s)) for p in s.rglob('*') if p.is_file()}
+          changed=set(subprocess.check_output(['git','diff','--cached','--name-only','-z']).decode().strip('\0').split('\0'))
+          assert changed and changed<=allowed,(changed-allowed)
+          PY
+          git commit -m "Release V14: verified V14-R9-R1 candidate"
+          test "$(git rev-parse HEAD^)" = "$base"
+          sha256sum -c "$GITHUB_WORKSPACE/ci-evidence/release-sha256.txt"
+          git rev-parse HEAD | tee "$GITHUB_WORKSPACE/ci-evidence/release-commit.txt"
+          git push origin HEAD:refs/heads/release/v14-verified-20261208
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$base"
+      - name: Preserve release preparation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: math-q-ci-013-release-preparation
+          path: ci-evidence/
+          retention-days: 7
