@@ -1,0 +1,171 @@
+name: Math-Q CI 010 cross-browser final acceptance
+on:
+  push:
+    branches: [test/math-q-browser]
+    paths: [.github/workflows/math-q-ci-010.yml]
+permissions:
+  contents: read
+jobs:
+  cross-browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [firefox, webkit]
+    env:
+      MQ_ENGINE: ${{ matrix.engine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 66ce995bd4cccd95f49f0389f5328b61ec512c0a
+          path: official-v13-source
+          persist-credentials: false
+      - name: Verify frozen candidate and actual official baseline
+        run: |
+          set -euo pipefail
+          mkdir -p ci-evidence ci-input/official-v13
+          git rev-parse HEAD | tee ci-evidence/commit.txt
+          echo '6c5abccdea2fb16ed7a103453d86c8c6e4ae0e705c22154a361a67cdc32c7e59  math-q-v14-r9-r1-candidate.zip' | sha256sum -c | tee ci-evidence/archive-integrity.txt
+          unzip -q math-q-v14-r9-r1-candidate.zip -d ci-input
+          (cd ci-input && sha256sum -c SHA256SUMS.txt) | tee ci-evidence/source-integrity.txt
+          test "$(git -C official-v13-source rev-parse HEAD)" = 66ce995bd4cccd95f49f0389f5328b61ec512c0a
+          git -C official-v13-source rev-parse HEAD | tee ci-evidence/official-v13-commit.txt
+          git -C official-v13-source archive HEAD | tar -x -C ci-input/official-v13
+          (cd ci-input/official-v13 && find . -type f -print0 | sort -z | xargs -0 sha256sum) > ci-evidence/official-v13-sha256.txt
+      - name: Install browser
+        run: |
+          python -m pip install playwright==1.52.0
+          python -m playwright install --with-deps "$MQ_ENGINE"
+      - name: Cross-browser safety, difficulty, PWA and official upgrade
+        run: |
+          set -euo pipefail
+          cat > ci-evidence/official-upgrade.py <<'PY'
+          import pathlib,sys,json,datetime,re,os
+          src=pathlib.Path('ci-input/tests/verify_pwa_r9.py').resolve()
+          strict=src.with_name('verify_pwa_r9_strict.py').read_text(encoding='utf-8')
+          marker='\nwith sync_playwright() as pw:'
+          assert strict.count(marker)==1
+          exec(compile(strict.split(marker)[0],str(src.with_name('verify_pwa_r9_strict.py')),'exec'))
+          
+          def store(p):
+           return p.evaluate("()=>Object.fromEntries(Object.keys(localStorage).sort().map(k=>[k,localStorage.getItem(k)]))")
+          def primary(p):
+           return json.loads(snap(p)[KEYS[0]])
+          def name(p):
+           if p.locator('#playerModal').is_visible():
+            p.locator('#playerNameInput').fill('CI V13 Synthetic')
+            p.locator('#savePlayerName').click()
+          def correct_first_grade(p):
+           text=p.locator('#question').inner_text()
+           numbers=list(map(int,re.findall(r'\d+',text)))
+           assert len(numbers)==2,text
+           a,b=numbers
+           ans=a+b if '+' in text else a-b if '−' in text or '-' in text else max(a,b) if '較大' in text else None
+           assert ans is not None,text
+           before=primary(p)
+           p.locator('#answer').fill(str(ans));p.locator('#submitAnswer').click()
+           after=primary(p)
+           assert after['correct']==before['correct']+1,(text,ans,before['correct'],after['correct'])
+           p.wait_for_timeout(1050)
+          def durable(p,before):
+           after=primary(p)
+           changes=delta(before,after)
+           print('V13 to R9 primary diff',json.dumps(changes,ensure_ascii=False),flush=True)
+           # These are durable player progress, not the normal question/timestamp rollover.
+           for k in ('coins','correct','combo','ability','grade','pet','pets','inventory','typeStats','recent','chest','player','hearts','rareEggs','legendaryEggs'):
+            assert after.get(k)==before.get(k),(k,before.get(k),after.get(k))
+           assert all(after['daily'].get(k)==v for k,v in before['daily'].items()),(before['daily'],after['daily'])
+           for k,v in before['login'].items():
+            assert after['login'].get(k)==v,(k,v,after['login'].get(k))
+           assert after['storageVersion']==13
+          def check(b,mobile,played):
+           mode('official-v13')
+           opts=devices['Pixel 7'].copy() if mobile else {'viewport':{'width':1280,'height':800}}
+           opts.pop('default_browser_type',None)
+           c=b.new_context(service_workers='allow',accept_downloads=True,**opts)
+           p=c.new_page();errs=[];dialogs=[]
+           p.on('pageerror',lambda e:errs.append(str(e)))
+           p.on('dialog',lambda d:(dialogs.append(d.message),d.accept()))
+           try:
+            # Same Taiwan and UTC date, no synthetic clock rollover during upgrade.
+            p.goto(URL);ready(p);activated(p);p.reload();ready(p);controlled(p)
+            assert p.locator('meta[name=mq-release]').count()==0
+            assert 'pet-math-v13' in cacheinfo(p)
+            name(p)
+            if played:
+             p.locator('#gradeSelect').select_option('1')
+             for _ in range(3):correct_first_grade(p)
+             p.locator('#petNameInput').fill('V13 Pet');p.locator('#saveName').click()
+            q=c.new_page();q.goto(URL);ready(q);controlled(q);name(q)
+            p.evaluate("async()=>await(await caches.open('other-app-v1')).put('/outside-data',new Response('KEEP'))")
+            before=store(p);saved=primary(p)
+            print('BEFORE',json.dumps({k:saved.get(k) for k in ('coins','correct','grade','ability','typeStats','daily','player')},ensure_ascii=False),flush=True)
+            mode();update(p);wait_waiting(p)
+            assert store(p)==before,'worker installation changed storage'
+            assert p.locator('meta[name=mq-release]').count()==0 and q.locator('meta[name=mq-release]').count()==0
+            p.goto(BASE+'/outside');q.close();activated(p)
+            assert store(p)==before,'worker activation changed storage'
+            p.goto(URL);ready(p);controlled(p);assert_pair(p);assert reply(p)['release']==RELEASE
+            durable(p,saved)
+            assert 'other-app-v1' in cacheinfo(p) and 'pet-math-v13' in cacheinfo(p)
+            assert p.evaluate("async()=>await(await(await caches.open('other-app-v1')).match('/outside-data')).text()")=='KEEP'
+            assert not errs,errs
+            before_offline=primary(p);c.set_offline(True);p.reload();ready(p);assert_pair(p);durable(p,before_offline)
+            print('DETAIL viewport',mobile,p.viewport_size,'dialogs',dialogs,'errors',errs,flush=True)
+           finally:c.close()
+          
+          with sync_playwright() as pw:
+           devices=pw.devices
+           b=getattr(pw,os.environ['MQ_ENGINE']).launch(headless=True)
+           print('BROWSER',b.version,'official V13 exact git commit; all synthetic game data')
+           for mobile in (False,):
+            for played in (False,True):
+             report(('mobile-emulated' if mobile else 'desktop')+(' played V13 upgrade' if played else ' fresh V13 upgrade'),lambda m=mobile,x=played:check(b,m,x))
+           b.close()
+          server.shutdown()
+          print(f'SUMMARY: total={len(results)} pass={sum(results)} fail={len(results)-sum(results)}',flush=True)
+          sys.exit(0 if len(results)==2 and all(results) else 1)
+          PY
+          cp -a ci-input/tests ci-input/cross-tests
+          python - <<'PATCH'
+          import pathlib,os,re
+          root=pathlib.Path('ci-input/cross-tests')
+          engine=os.environ['MQ_ENGINE']
+          for name in ['verify_policy_http_ci.py','verify_ci003_cr_r9.py','verify_multitab_r9.py','verify_difficulty_browser_r9.py','verify_pwa_r9_strict.py']:
+              p=root/name
+              original=p.read_text()
+              updated,n=re.subn(r'\b(pw|p)\.chromium\.launch\(',lambda m:m.group(1)+'.'+engine+'.launch(',original)
+              assert n==1,(name,n)
+              p.write_text(updated)
+          PATCH
+          diff -ru ci-input/tests ci-input/cross-tests > ci-evidence/harness-engine.patch || test "$?" = 1
+          printf 'suite\texit_status\n' > ci-evidence/status.tsv
+          result=0
+          set +e
+          run_case() {
+            local name="$1" file="$2" count="$3"
+            timeout 420s python -u "$file" 2>&1 | tee "ci-evidence/$name.log"
+            local code=${PIPESTATUS[0]}
+            printf '%s\t%s\n' "$name" "$code" >> ci-evidence/status.tsv
+            if [ "$code" -ne 0 ] || ! grep -Fq "SUMMARY: total=$count pass=$count fail=0" "ci-evidence/$name.log"; then result=1; fi
+          }
+          run_case policy ci-input/cross-tests/verify_policy_http_ci.py 23
+          run_case recovery ci-input/cross-tests/verify_ci003_cr_r9.py 11
+          run_case multitab ci-input/cross-tests/verify_multitab_r9.py 14
+          run_case difficulty ci-input/cross-tests/verify_difficulty_browser_r9.py 8
+          run_case pwa ci-input/cross-tests/verify_pwa_r9_strict.py 11
+          run_case official-upgrade ci-evidence/official-upgrade.py 2
+          cat ci-evidence/status.tsv
+          exit "$result"
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: math-q-ci-010-${{ matrix.engine }}
+          path: ci-evidence/
+          retention-days: 7
+          if-no-files-found: warn
