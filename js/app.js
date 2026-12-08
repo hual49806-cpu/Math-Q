@@ -71,14 +71,55 @@
     }
   };
 
-  let state=loadState();
+  let state;
+  try {
+    state=loadState();
+  } catch (error) {
+    if (!error || !['EXTRA_NODE_LIMIT','EXTRA_DEPTH_LIMIT','UNSAFE_LOCAL_FIELD','UNRECOGNIZED_LOCAL_SAVE','STALE_LOCAL_SAVE'].includes(error.code)) throw error;
+    // Fail closed before registering game handlers/timers or writing defaults.
+    const reason=error.code==='UNRECOGNIZED_LOCAL_SAVE'?'現有存檔無法辨識，沒有可安全載入的備份。':String(error.message)+'。';
+    const message=reason+'遊戲已停止啟動，以避免裁減或覆蓋原始資料。請勿清除瀏覽器資料，請聯絡管理者備份及處理原始存檔。';
+    document.body.textContent=message;
+    alert(message);
+    return;
+  }
+  let observedDay=todayKey();
+  let answerLocked=false,nextQuestionTimer=null;
   let audioContext=null;
   const $=id=>document.getElementById(id);
+  let staleStopped=false;
+  function stopStale(error, duringImport=false){
+    if(staleStopped)return;
+    staleStopped=true;
+    clearTimeout(nextQuestionTimer);nextQuestionTimer=null;
+    const message=(duringImport?'匯入失敗，還原未完成或無法確認。原存檔可能受影響。':'')+(error&&error.message?error.message+'。':'')+'存檔內容與本分頁的基準不一致，本分頁已停止寫入。請關閉其他遊戲分頁，再重新載入。未儲存的本頁操作不會合併；請勿清除瀏覽器資料。';
+    document.body.textContent=message;
+    alert(message);
+  }
+  // Check before changing live state as well as at each storage operation.
+  function guarded(fn){return function(...args){
+    if(staleStopped)return;
+    const handle=error=>{if(window.SaveSystem.isStale()){stopStale(error);return;}throw error;};
+    try{
+      window.SaveSystem.assertFresh();
+      const result=fn.apply(this,args);
+      return result&&typeof result.catch==='function'?result.catch(handle):result;
+    }catch(error){return handle(error);}
+  }}
+  function on(element,type,fn){element.addEventListener(type,guarded(fn));}
+  window.addEventListener('storage',event=>{
+    if(event.storageArea===localStorage&&(event.key===null||['petMathPermanent','petMathPermanentBackup','petMathDailyBackup'].includes(event.key)))guarded(()=>{})();
+  });
 
   function clone(obj){return JSON.parse(JSON.stringify(obj))}
-  function todayKey(){return new Date().toISOString().slice(0,10)}
+  function todayKey(){return window.SaveSystem.todayKey()}
+  function syncDaily(){
+    if(!window.SaveSystem.refreshDaily(state,todayKey()))return false;
+    saveState();return true
+  }
+  function checkDay(){if(observedDay!==todayKey())render()}
   function loadState(){
-    return window.SaveSystem.load(defaultState,todayKey())
+    return window.SaveSystem.load(defaultState,todayKey(),{typeIds:Object.keys(TYPE_LABELS)})
   }
   function saveState(){
     window.SaveSystem.save(state)
@@ -88,7 +129,7 @@
     $('savePlayerName').textContent=isEdit?'儲存名稱':'開始遊戲';
     $('playerNameInput').value=state.player.name||'';
     $('playerModal').classList.remove('hidden');
-    setTimeout(()=>$('playerNameInput').focus(),50)
+    setTimeout(guarded(()=>{const el=$('playerNameInput');if(el)el.focus()}),50)
   }
   function savePlayerName(){
     const name=$('playerNameInput').value.trim();
@@ -211,7 +252,8 @@
   ]}
   function claimedKey(key){return `claimed_${key}`}
   function claimTask(task){
-    if(state.daily[claimedKey(task.key)]||state.daily[task.key]<task.target)return;
+    if(syncDaily())render();
+    if(state.daily.date>todayKey()||state.daily[claimedKey(task.key)]||state.daily[task.key]<task.target)return;
     state.daily[claimedKey(task.key)]=true;state.coins+=task.reward;flyCoins(task.reward);sound('correct');
     showNotice(`任務完成，獲得 ${task.reward} 金幣`);saveState();render()
   }
@@ -221,8 +263,8 @@
       const value=Math.min(state.daily[task.key],task.target),done=value>=task.target,claimed=!!state.daily[claimedKey(task.key)];
       const card=document.createElement('div');card.className='task-card'+(done?' done':'');
       card.innerHTML=`<h3>${done?'✅':'🎯'} ${task.label}</h3><div>${value} / ${task.target}</div><div class="task-progress"><div style="width:${value/task.target*100}%"></div></div><p>獎勵：${task.reward} 金幣</p>`;
-      const b=document.createElement('button');b.className=done&&!claimed?'primary':'secondary';b.textContent=claimed?'已領取':done?'領取獎勵':'進行中';b.disabled=!done||claimed;
-      b.addEventListener('click',()=>claimTask(task));card.appendChild(b);wrap.appendChild(card)
+      const b=document.createElement('button');b.className=done&&!claimed?'primary':'secondary';b.textContent=claimed?'已領取':done?'領取獎勵':'進行中';b.disabled=!done||claimed||state.daily.date>todayKey();
+      on(b,'click',()=>claimTask(task));card.appendChild(b);wrap.appendChild(card)
     })
   }
   function renderTeacherSummary(){
@@ -232,7 +274,8 @@
     $('teacherSummary').innerHTML=data.map(([a,b])=>`<div class="teacher-card"><span>${a}</span><b>${b}</b></div>`).join('')
   }
   function useGacha(){
-    if(state.daily.gachaUsed)return;
+    if(syncDaily())render();
+    if(state.daily.date>todayKey()||state.daily.gachaUsed)return;
     const prizes=[
       {text:'獲得 50 金幣',coins:50},{text:'獲得 30 金幣',coins:30},
       {text:'獲得胡蘿蔔 ×2',food:'carrot',count:2},{text:'獲得小魚乾 ×2',food:'fish',count:2},
@@ -245,7 +288,7 @@
   }
   function renderGacha(){
     $('gachaStatus').textContent=state.daily.gachaUsed?'今天已抽過，明天再來！':'今天尚未抽取，可免費抽一次。';
-    $('gachaButton').disabled=state.daily.gachaUsed;$('gachaButton').textContent=state.daily.gachaUsed?'今日已抽取':'免費抽一次'
+    $('gachaButton').disabled=state.daily.gachaUsed||state.daily.date>todayKey();$('gachaButton').textContent=state.daily.gachaUsed?'今日已抽取':'免費抽一次'
   }
 
   const LOGIN_REWARDS=[
@@ -258,10 +301,10 @@
     {label:'稀有蛋×1',emoji:'🥚',rareEggs:1}
   ];
 
-  function dateKey(date=new Date()){return date.toISOString().slice(0,10)}
+  function dateKey(date=new Date()){return window.SaveSystem.todayKey(date)}
   function dayDiff(a,b){
     if(!a||!b)return 999;
-    return Math.round((new Date(b+'T00:00:00')-new Date(a+'T00:00:00'))/86400000)
+    return Math.round((new Date(b+'T00:00:00Z')-new Date(a+'T00:00:00Z'))/86400000)
   }
   function addRandomFood(count=1){
     const keys=Object.keys(FOODS),key=keys[rand(0,keys.length-1)];
@@ -280,8 +323,9 @@
     return texts.join('、')
   }
   function claimDailyLogin(){
+    if(syncDaily())render();
     const today=dateKey(),last=state.login.lastClaimDate;
-    if(last===today)return;
+    if(state.daily.date>today||last>=today)return;
     const diff=dayDiff(last,today);
     state.login.streak=diff===1?Math.min(7,(state.login.streak||0)+1):1;
     state.login.lastClaimDate=today;
@@ -292,15 +336,15 @@
     saveState();render()
   }
   function renderLogin(){
-    const today=dateKey(),claimed=state.login.lastClaimDate===today;
+    const today=dateKey(),claimed=state.login.lastClaimDate>=today,clockBehind=state.daily.date>today||state.login.lastClaimDate>today;
     const nextStreak=claimed?state.login.streak:(dayDiff(state.login.lastClaimDate,today)===1?Math.min(7,(state.login.streak||0)+1):1);
     $('loginRewards').innerHTML=LOGIN_REWARDS.map((r,i)=>{
       const day=i+1,current=day===nextStreak,done=claimed&&day<=state.login.streak;
       return `<div class="login-day ${current?'current':''} ${done?'claimed':''}"><b>第${day}天</b><div>${r.emoji}</div><small>${r.label}</small></div>`
     }).join('');
-    $('claimLogin').disabled=claimed;
+    $('claimLogin').disabled=claimed||clockBehind;
     $('claimLogin').textContent=claimed?'今日已領取':'領取今日獎勵';
-    $('loginStatus').textContent=claimed?`今日已領取，連續登入第${state.login.streak}天。`:`今天可領取第${nextStreak}天獎勵。`
+    $('loginStatus').textContent=clockBehind?'裝置日期早於已記錄日期，暫停每日獎勵。':claimed?`今日已領取，連續登入第${state.login.streak}天。`:`今天可領取第${nextStreak}天獎勵。`
   }
   function rewardBurst(items=['✨','🎉','⭐']){
     const wrap=document.createElement('div');wrap.className='reward-burst';
@@ -392,82 +436,79 @@
     return weighted[rand(0,weighted.length-1)]
   }
 
-  function generateQuestion(){
+  // MQ-009: four ability bands; existing grade/type selection stays unchanged.
+  function difficultyTier(ability){return ability<140?0:ability<220?1:ability<320?2:3}
+  function difficultyQuestion(type,L){
+    const pick=a=>a[rand(0,a.length-1)], R=rand;
+    const range=(a,b)=>Array.from({length:b-a+1},(_,i)=>a+i);
+    // Bounded sampling; the fallback is a verified member of the same band.
+    const sample=(make,ok,fallback)=>{for(let i=0;i<512;i++){const v=make();if(ok(...v))return v}return fallback.slice()};
+    const digits=(a,b,op)=>{let carry=0,count=0,cross=false;while(a||b){let x=a%10,y=b%10;let next=op==='+'?Number(x+y+carry>=10):Number(x-y-carry<0);if(op==='−'&&x===0&&carry&&next)cross=true;count+=next;carry=next;a=Math.floor(a/10);b=Math.floor(b/10)}return [count,cross]};
+    const mulCarries=(a,b)=>{let c=0,n=0;while(a){c=Math.floor(((a%10)*b+c)/10);n+=Number(c>0);a=Math.floor(a/10)}return n};
+    const arith=(a,b,op)=>({text:`${a} ${op} ${b} = ?`,answer:op==='+'?a+b:op==='−'?a-b:op==='×'?a*b:a/b});
+    let a,b,c,d,k,n,q,x,y,op;
+    switch(type){
+    case 'g1_add20':
+      [a,b]=sample(()=>{let a=R(0,15);return [a,R(0,20-a)]},(a,b)=>{let z=a+b,carry=a%10+b%10>=10;return [z<=5,z>=6&&z<=10,z>=11&&z<=19&&!carry,z>=11&&z<=20&&carry][L]},[[2,3],[4,5],[11,4],[8,7]][L]);return arith(a,b,'+');
+    case 'g1_sub20':
+      [a,b]=sample(()=>{let a=R(5,20);return [a,R(0,a)]},(a,b)=>{let borrow=a%10<b%10;return [a<=10&&!borrow,a>=11&&!borrow,a>=11&&a%10!==0&&borrow,(a===10||a===20)&&b%10!==0][L]},[[5,2],[15,3],[13,7],[20,7]][L]);return arith(a,b,'−');
+    case 'g1_add100':
+      [a,b]=sample(()=>{let a=R(10,70);return [a,R(1,99-a)]},(a,b)=>{let z=a+b,t=a%10+b%10>=10;return [z<=40&&!t,z>=41&&!t,z<=60&&t,z>=61&&t][L]},[[21,8],[52,7],[28,7],[57,8]][L]);return Math.random()<.5?arith(a,b,'+'):arith(a+b,b,'−');
+    case 'g1_compare':
+      [a,b]=sample(()=>[R(1,99),R(1,99)],(a,b)=>{let m=Math.min(a,b),M=Math.max(a,b),t=Math.floor(M/10)-Math.floor(m/10);return a!==b&&[M<=9,m<=9&&M>=10,m>=10&&t>=2,m>=10&&t<=1][L]},[[2,8],[7,23],[26,58],[43,47]][L]);return {text:`${a} 和 ${b}，較大的數是多少？`,answer:Math.max(a,b)};
+    case 'g2_addsub': case 'g3_addsub': case 'g4_addsub': {
+      const len=Number(type[1]), lo=10**(len-1),hi=10**len-1;op=Math.random()<.5?'+':'−';
+      const witness={2:{'+':[[22,14],[64,23],[37,28],[78,59]],'−':[[42,21],[64,23],[53,28],[80,27]]},3:{'+':[[123,234],[123,148],[167,258],[789,567]],'−':[[456,123],[453,128],[531,278],[502,187]]},4:{'+':[[1234,2345],[1234,1118],[1267,2358],[9876,5678]],'−':[[4567,1234],[4563,1238],[5431,1278],[5002,1876]]}}[len][op][L];
+      [a,b]=sample(()=>{let a=R(lo,hi),b=R(lo,hi);if(op==='−'&&b>a)[a,b]=[b,a];return [a,b]},(a,b)=>{let [v,cross]=digits(a,b,op);let high=op==='+'?v===len:len===2?a%10===0&&v>0:cross&&v>=2;if(len===2)return [a<=49&&b<=49&&v===0,Math.max(a,b)>=50&&v===0,v>=1&&!high&&(op==='−'||a+b<100),high][L];return [v===0,v===1,v>=2&&!high,high][L]},witness);return arith(a,b,op);}
+    case 'g2_mul':
+      [a,b]=sample(()=>[R(2,9),R(2,9)],(a,b)=>{let m=Math.min(a,b),v=[a,b];return [v.some(x=>x===2||x===5),v.every(x=>x!==2&&x!==5)&&v.some(x=>x===3||x===4),m===6,m>=7][L]},[[2,8],[3,7],[6,8],[7,9]][L]);return arith(a,b,'×');
+    case 'g2_div': d=pick([[2,5],[3,4],[6,7],[8,9]][L]);q=R(2,9);return arith(d*q,d,'÷');
+    case 'g2_time': a=L+1;return {text:`${a} 小時等於多少分鐘？`,answer:a*60};
+    case 'g3_mul': [a,b]=sample(()=>[R(100,999),R(2,9)],(a,b)=>mulCarries(a,b)===L&&(L!==0||b<=5),[[123,2],[125,2],[146,3],[987,9]][L]);return arith(a,b,'×');
+    case 'g3_div': d=R(...[[2,3],[2,5],[6,9],[6,9]][L]);q=pick([range(2,11).map(x=>x*10),range(20,110).filter(x=>x%10),range(20,99).filter(x=>x%10),range(101,109)][L]);return arith(d*q,d,'÷');
+    case 'g3_fraction':
+      [d,a,b]=sample(()=>{let d=R(3,10),a=R(1,d-1);return [d,a,R(1,d-a)]},(d,a,b)=>[d<=5&&Math.min(a,b)===1,d>=6&&Math.min(a,b)===1&&a+b<d,Math.min(a,b)>=2&&a+b<d,Math.min(a,b)>=2&&a+b===d][L],[[3,1,1],[8,1,3],[7,2,3],[9,4,5]][L]);return {text:`同分母分數：${a}/${d} + ${b}/${d}\n答案的分子是多少？`,answer:a+b};
+    case 'g4_mul':a=R(100,999);b=pick([[10,20,30,40],range(10,29).filter(x=>x%10>=1&&x%10<=3),range(10,49).filter(x=>x%10>=4&&x%10<=6),range(37,49).filter(x=>x%10>=7)][L]);return arith(a,b,'×');
+    case 'g4_div': d=pick([[10,20,30],[10,20,30],range(11,19),range(21,29)][L]);q=R(...[[10,49],[50,99],[10,49],[50,99]][L]);return arith(d*q,d,'÷');
+    case 'g4_factor': {
+      const yes=R(0,1);const pool=[];for(let n=12;n<=60;n++)for(const i of [[1,2,5,10],[3,4,6],[7,8,9,11,12],range(13,30)][L])if(i<=n&&Number(n%i===0)===yes)pool.push([n,i]);[n,a]=pick(pool);return {text:`${a} 是 ${n} 的因數嗎？\n是請輸入1，不是請輸入0`,answer:yes};}
+    case 'g4_decimal': [a,b]=sample(()=>[R(10,99),R(10,99)],(a,b)=>{let carry=a%10+b%10>=10;return [!carry&&a+b<100,carry&&a+b<100,!carry&&a+b>=100,carry&&a+b>=100][L]},[[12,23],[27,36],[62,53],[68,57]][L]);return {text:`${(a/10).toFixed(1)} + ${(b/10).toFixed(1)} = ?\n答案乘以10是多少？`,answer:a+b};
+    case 'g5_fraction': [d,a,b]=sample(()=>{let d=R(3,12);return [d,R(1,d-1),R(1,d-1)]},(d,a,b)=>[d<=5&&a+b<d,d>=6&&a+b<d,a+b===d,a+b>d][L],[[4,1,2],[9,2,4],[8,3,5],[9,7,6]][L]);return {text:`${a}/${d} + ${b}/${d}\n未約分答案的分子是多少？`,answer:a+b};
+    case 'g5_decimal': [a,b]=sample(()=>[R(100,999),R(10,99)],(a,b)=>{let frac=a%10<b%10,unit=Math.floor(a/10)%10-Math.floor(b/10)%10-Number(frac)<0;return [!frac&&!unit,frac&&!unit,!frac&&unit,frac&&unit][L]},[[238,23],[232,27],[218,53],[202,57]][L]);return {text:`${(a/10).toFixed(1)} − ${(b/10).toFixed(1)} = ?\n答案乘以10是多少？`,answer:a-b};
+    case 'g5_average': [a,b,c]=sample(()=>{let values=L===0?[40,50,60,70,80,90]:L===1?range(8,18).map(x=>x*5):range(40,90);return [pick(values),pick(values),pick(values)]},(a,b,c)=>{let v=[a,b,c],span=Math.max(...v)-Math.min(...v);return (a+b+c)%3===0&&[v.every(x=>x%10===0),v.every(x=>x%5===0)&&v.some(x=>x%10!==0),v.some(x=>x%5!==0)&&span<=25,v.some(x=>x%5!==0)&&span>=26][L]},[[60,70,80],[45,60,75],[61,65,69],[41,70,90]][L]);return {text:`三次成績為 ${a}、${b}、${c}\n平均是多少？`,answer:(a+b+c)/3};
+    case 'g5_volume': [a,b,c]=sample(()=>[R(2,10),R(2,10),R(2,10)],(...v)=>[v.filter(x=>x===2||x===5).length>=2,v.filter(x=>x===10).length===1&&v.filter(x=>x!==10).every(x=>x!==2&&x!==5),v.every(x=>x>=3&&x<=9&&x!==5)&&v.some(x=>x<=4),v.every(x=>x>=6&&x<=9)][L],[[2,5,6],[10,3,7],[3,6,7],[7,8,9]][L]);return {text:`長方體長${a}、寬${b}、高${c}\n體積是多少？`,answer:a*b*c};
+    case 'g6_ratio':case 'g7_proportion':a=R(2,9);b=R(2,9);k=pick([[2,5],[3,4],[6,7],type==='g6_ratio'?[8]:[8,9,10]][L]);return {text:type==='g6_ratio'?`${a}：${b} = ${a*k}：□`:`${a}/${b} = ${a*k}/x\nx = ?`,answer:b*k};
+    case 'g6_percent':a=pick([[50],[10,20],[25],[75]][L]);b=R(2,20)*20;return {text:`${b} 的 ${a}% 是多少？`,answer:b*a/100};
+    case 'g6_speed':a=pick(range(30,90).filter(x=>L<2?x%10===0:x%10!==0));b=R(...[[2,2],[3,5],[2,3],[4,5]][L]);return {text:`每小時 ${a} 公里，行駛 ${b} 小時\n路程是多少公里？`,answer:a*b};
+    case 'g6_circle':a=R(...[[2,4],[5,10],[2,5],[6,10]][L]);return {text:`圓的半徑為${a}，取圓周率3\n${L<2?'圓周長':'圓面積'}是多少？`,answer:L<2?6*a:3*a*a};
+    case 'g7_exp':a=R(2,6);[b,c]=sample(()=>[R(2,4),R(1,3)],(b,c)=>[[3],[4],[5,6],[7]][L].includes(b+c),[[2,1],[3,1],[3,2],[4,3]][L]);return {text:`${a}^${b} × ${a}^${c} = ${a}^□\n指數是多少？`,answer:b+c};
+    case 'g7_sci':a=R(1,9);n=pick([[2],[3],[4,5],[6]][L]);return {text:`${a} × 10^${n} 展開後有幾個0？`,answer:n};
+    case 'g7_linear':x=R(...(L<2?[0,15]:[-10,-1]));a=R(...[[2,4],[2,8],[2,8],[5,8]][L]);b=R(...(L%2?[-20,-1]:[0,20]));return {text:`${a}x ${b>=0?'+':'−'} ${Math.abs(b)} = ${a*x+b}\nx = ?`,answer:x};
+    case 'g7_system': {
+      [a,b,c,d]=sample(()=>[R(1,5),R(1,5),R(1,5),R(1,5)],(a,b,c,d)=>{let same=a===c||b===d,mult=a%c===0||c%a===0||b%d===0||d%b===0;return a*d!==b*c&&[same,!same&&mult,!same&&!mult,!same&&!mult][L]},[[1,2,1,3],[2,1,4,3],[2,3,3,5],[2,3,3,5]][L]);[x,y]=L<3?[R(0,12),R(0,12)]:sample(()=>[R(-8,12),R(-8,12)],(x,y)=>x<0||y<0,[-1,2]);return {text:`${a}x + ${b}y = ${a*x+b*y}\n${c}x + ${d}y = ${c*x+d*y}\n求 x + y`,answer:x+y};}
+    case 'g7_factor':op=L===0?'最大公因數':L===1||L===3?'最小公倍數':pick(['最大公因數','最小公倍數']);[a,b]=sample(()=>[R(12,60),R(12,60)],(a,b)=>{let div=a%b===0||b%a===0,g=gcd(a,b);return [div,div,!div&&g>1,g===1][L]},[[12,24],[15,45],[18,30],[29,35]][L]);return {text:`${a} 和 ${b} 的${op}是多少？`,answer:op==='最大公因數'?gcd(a,b):lcm(a,b)};
+    case 'g8_quadratic': [a,b]=L===0?[0,R(1,5)]:L===2?[R(-8,-1),R(1,8)]:sample(()=>L===1?[R(1,8),R(1,8)]:[R(-8,-1),R(-8,-1)],(a,b)=>a!==b,L===1?[2,5]:[-7,-3]);c=a+b;d=a*b;return {text:`x² ${c<=0?'+':'−'} ${Math.abs(c)}x ${d>=0?'+':'−'} ${Math.abs(d)} = 0\n較大的根是多少？`,answer:Math.max(a,b)};
+    case 'g8_sqrt':n=R(...[[2,5],[6,9],[10,13],[14,18]][L]);return {text:`√${n*n} = ?`,answer:n};
+    case 'g8_pythagorean':[a,b,c]=pick([[[3,4,5]],[[6,8,10]],[[5,12,13]],[[8,15,17],[7,24,25]]][L]);return {text:`直角三角形兩股為 ${a}、${b}\n斜邊是多少？`,answer:c};
+    case 'g8_formula':[a,b]=sample(()=>[R(2,20),R(2,20)],(a,b)=>{let n=a+b;return [n<=10,n>=11&&n<=20&&n%10!==0,n>=21&&n<=30&&n%10!==0,n>=31&&n<=40&&n%10!==0][L]},[[2,3],[6,7],[12,13],[17,19]][L]);return {text:`(${a} + ${b})² = ?`,answer:(a+b)**2};
+    case 'g8_poly':[a,c]=sample(()=>[R(-8,8),R(-8,8)],(a,c)=>[a>=0&&c>=0&&a+c>0,a*c<0&&a+c>0,a*c<0&&a+c<0,a*c<0&&a+c===0][L],[[2,3],[7,-2],[-7,2],[-5,5]][L]);b=R(-8,8);d=R(-8,8);return {text:`(${a}x + ${b}) + (${c}x + ${d})\nx 的係數是多少？`,answer:a+c};
+    case 'g8_arithmetic':a=R(1,20);b=R(2,10);n=R(...(L%2?[9,15]:[5,8]));c=a+(n-1)*b;return L<2?{text:`等差數列首項${a}，公差${b}\n第${n}項是多少？`,answer:c}:{text:`等差數列首項${a}，第${n}項為${c}\n前${n}項和是多少？`,answer:n*(a+c)/2};
+    case 'g8_geometric':a=R(1,6);b=R(...(L<2?[2,2]:[3,4]));n=R(...[[3,3],[4,6],[3,4],[5,6]][L]);return {text:`等比數列首項${a}，公比${b}\n第${n}項是多少？`,answer:a*b**(n-1)};
+    case 'g8_triangle':[a,b]=sample(()=>{let a=R(20,100);return [a,R(20,140-a)]},(a,b)=>L%2?(a%10!==0||b%10!==0):(a%10===0&&b%10===0),L%2?[47,68]:[40,60]);return L<2?{text:`三角形兩內角為 ${a}°、${b}°\n第三個內角是多少度？`,answer:180-a-b}:{text:`三角形兩個不相鄰內角為 ${a}°、${b}°\n對應外角是多少度？`,answer:a+b};
+    default:throw new Error('Unknown question type: '+type);
+    }
+  }
+
+  function generateQuestion(keepPendingTimer=false){
+    if(keepPendingTimer!==true){clearTimeout(nextQuestionTimer);nextQuestionTimer=null;}
     const type=chooseAdaptiveType();
-    let text='',answer=0;
-
-    if(type==='g1_add20'){const a=rand(0,15),b=rand(0,20-a);text=`${a} + ${b} = ?`;answer=a+b}
-    if(type==='g1_sub20'){const a=rand(5,20),b=rand(0,a);text=`${a} − ${b} = ?`;answer=a-b}
-    if(type==='g1_add100'){
-      let a=rand(10,70),b=rand(1,99-a);
-      if(Math.random()<.5){text=`${a} + ${b} = ?`;answer=a+b}else{const c=a+b;text=`${c} − ${b} = ?`;answer=a}
-    }
-    if(type==='g1_compare'){const a=rand(1,99),b=rand(1,99);text=`${a} 和 ${b}，較大的數是多少？`;answer=Math.max(a,b)}
-
-    if(type==='g2_addsub'){let a=rand(10,99),b=rand(10,99);if(Math.random()<.5){text=`${a} + ${b} = ?`;answer=a+b}else{if(b>a)[a,b]=[b,a];text=`${a} − ${b} = ?`;answer=a-b}}
-    if(type==='g2_mul'){const a=rand(2,9),b=rand(2,9);text=`${a} × ${b} = ?`;answer=a*b}
-    if(type==='g2_div'){const d=rand(2,9),q=rand(2,9);text=`${d*q} ÷ ${d} = ?`;answer=q}
-    if(type==='g2_time'){const h=rand(1,4);text=`${h} 小時等於多少分鐘？`;answer=h*60}
-
-    if(type==='g3_addsub'){let a=rand(100,999),b=rand(100,999);if(Math.random()<.5){text=`${a} + ${b} = ?`;answer=a+b}else{if(b>a)[a,b]=[b,a];text=`${a} − ${b} = ?`;answer=a-b}}
-    if(type==='g3_mul'){const a=rand(100,999),b=rand(2,9);text=`${a} × ${b} = ?`;answer=a*b}
-    if(type==='g3_div'){const d=rand(2,9),q=rand(20,110);text=`${d*q} ÷ ${d} = ?`;answer=q}
-    if(type==='g3_fraction'){const den=rand(3,10),n1=rand(1,den-1),n2=rand(1,den-n1);text=`同分母分數：${n1}/${den} + ${n2}/${den}\n答案的分子是多少？`;answer=n1+n2}
-
-    if(type==='g4_addsub'){let a=rand(1000,9999),b=rand(1000,9999);if(Math.random()<.5){text=`${a} + ${b} = ?`;answer=a+b}else{if(b>a)[a,b]=[b,a];text=`${a} − ${b} = ?`;answer=a-b}}
-    if(type==='g4_mul'){const a=rand(100,999),b=rand(10,49);text=`${a} × ${b} = ?`;answer=a*b}
-    if(type==='g4_div'){const d=rand(10,30),q=rand(10,99);text=`${d*q} ÷ ${d} = ?`;answer=q}
-    if(type==='g4_factor'){const n=rand(12,60),factors=[];for(let i=1;i<=n;i++)if(n%i===0)factors.push(i);const pick=factors[rand(0,factors.length-1)];text=`${pick} 是 ${n} 的因數嗎？\n是請輸入1，不是請輸入0`;answer=1}
-    if(type==='g4_decimal'){const a=rand(10,99)/10,b=rand(10,99)/10;text=`${a.toFixed(1)} + ${b.toFixed(1)} = ?\n答案乘以10是多少？`;answer=Math.round((a+b)*10)}
-
-    if(type==='g5_fraction'){const d=rand(3,12),a=rand(1,d-1),b=rand(1,d-1);text=`${a}/${d} + ${b}/${d}\n未約分答案的分子是多少？`;answer=a+b}
-    if(type==='g5_decimal'){const a=rand(100,999)/10,b=rand(10,99)/10;text=`${a.toFixed(1)} − ${b.toFixed(1)} = ?\n答案乘以10是多少？`;answer=Math.round((a-b)*10)}
-    if(type==='g5_average'){const a=rand(40,90),b=rand(40,90),c=rand(40,90);const sum=a+b+c;const adjusted=sum-sum%3;text=`三次成績為 ${a}、${b}、${c+(3-sum%3)%3}\n平均是多少？`;answer=(adjusted+(3-sum%3)%3)/3}
-    if(type==='g5_volume'){const a=rand(2,10),b=rand(2,10),c=rand(2,10);text=`長方體長${a}、寬${b}、高${c}\n體積是多少？`;answer=a*b*c}
-
-    if(type==='g6_ratio'){const a=rand(2,9),b=rand(2,9),k=rand(2,8);text=`${a}：${b} = ${a*k}：□`;answer=b*k}
-    if(type==='g6_percent'){const p=[10,20,25,50,75][rand(0,4)],whole=rand(2,20)*20;text=`${whole} 的 ${p}% 是多少？`;answer=whole*p/100}
-    if(type==='g6_speed'){const speed=rand(30,90),time=rand(2,5);text=`每小時 ${speed} 公里，行駛 ${time} 小時\n路程是多少公里？`;answer=speed*time}
-    if(type==='g6_circle'){const r=rand(2,10);if(Math.random()<.5){text=`圓的半徑為${r}，取圓周率3\n圓周長是多少？`;answer=2*3*r}else{text=`圓的半徑為${r}，取圓周率3\n圓面積是多少？`;answer=3*r*r}}
-
-    if(type==='g7_exp'){const base=rand(2,6),m=rand(2,4),n=rand(1,3);text=`${base}^${m} × ${base}^${n} = ${base}^□\n指數是多少？`;answer=m+n}
-    if(type==='g7_sci'){const a=rand(1,9),n=rand(2,6);text=`${a} × 10^${n} 展開後有幾個0？`;answer=n}
-    if(type==='g7_linear'){const x=rand(-10,15),a=rand(2,8),b=rand(-20,20);text=`${a}x ${b>=0?'+':'−'} ${Math.abs(b)} = ${a*x+b}\nx = ?`;answer=x}
-    if(type==='g7_system'){
-      const x=rand(-8,12),y=rand(-8,12),a=rand(1,5),b=rand(1,5),c=rand(1,5),d=rand(1,5);
-      text=`${a}x + ${b}y = ${a*x+b*y}\n${c}x + ${d}y = ${c*x+d*y}\n求 x + y`;answer=x+y
-    }
-    if(type==='g7_proportion'){const a=rand(2,9),b=rand(2,9),k=rand(2,10);text=`${a}/${b} = ${a*k}/x\nx = ?`;answer=b*k}
-    if(type==='g7_factor'){const a=rand(12,60),b=rand(12,60);if(Math.random()<.5){text=`${a} 和 ${b} 的最大公因數是多少？`;answer=gcd(a,b)}else{text=`${a} 和 ${b} 的最小公倍數是多少？`;answer=lcm(a,b)}}
-
-    if(type==='g8_quadratic'){
-      let r1=rand(-8,8),r2=rand(-8,8);if(r1===r2)r2+=2;
-      const sum=r1+r2,prod=r1*r2;
-      text=`x² ${sum<=0?'+':'−'} ${Math.abs(sum)}x ${prod>=0?'+':'−'} ${Math.abs(prod)} = 0\n較大的根是多少？`;answer=Math.max(r1,r2)
-    }
-    if(type==='g8_sqrt'){const n=rand(2,18);text=`√${n*n} = ?`;answer=n}
-    if(type==='g8_pythagorean'){
-      const triples=[[3,4,5],[5,12,13],[6,8,10],[8,15,17],[7,24,25]];
-      const [a,b,c]=triples[rand(0,triples.length-1)];text=`直角三角形兩股為 ${a}、${b}\n斜邊是多少？`;answer=c
-    }
-    if(type==='g8_formula'){const a=rand(2,20),b=rand(2,20);text=`(${a} + ${b})² = ?`;answer=(a+b)**2}
-    if(type==='g8_poly'){const a=rand(-8,8),b=rand(-8,8),c=rand(-8,8),d=rand(-8,8);text=`(${a}x + ${b}) + (${c}x + ${d})\nx 的係數是多少？`;answer=a+c}
-    if(type==='g8_arithmetic'){
-      const first=rand(1,20),diff=rand(2,10),n=rand(5,15);
-      if(Math.random()<.5){text=`等差數列首項${first}，公差${diff}\n第${n}項是多少？`;answer=first+(n-1)*diff}
-      else{const last=first+(n-1)*diff;text=`等差數列首項${first}，第${n}項為${last}\n前${n}項和是多少？`;answer=n*(first+last)/2}
-    }
-    if(type==='g8_geometric'){const first=rand(1,6),ratio=rand(2,4),n=rand(3,6);text=`等比數列首項${first}，公比${ratio}\n第${n}項是多少？`;answer=first*ratio**(n-1)}
-    if(type==='g8_triangle'){
-      const a=rand(20,100),b=rand(20,140-a);const c=180-a-b;
-      if(Math.random()<.5){text=`三角形兩內角為 ${a}°、${b}°\n第三個內角是多少度？`;answer=c}
-      else{text=`三角形兩個不相鄰內角為 ${a}°、${b}°\n對應外角是多少度？`;answer=a+b}
-    }
+    const {text,answer}=difficultyQuestion(type,difficultyTier(state.ability));
 
     state.currentType=type;state.answer=answer;state.questionStartedAt=Date.now();
     $('question').textContent=text;
     $('questionType').textContent=TYPE_LABELS[type];
     $('gradeScope').textContent=`${state.grade}年級範圍：${GRADE_SCOPES[state.grade]}`;
+    answerLocked=false;
     $('answer').value='';$('answer').focus();renderAI()
   }
 
@@ -491,8 +532,11 @@
   }
 
   function submitAnswer(){
+    if(answerLocked)return;
     const value=$('answer').value.trim();
     if(!value){$('feedback').textContent='請先輸入答案。';return}
+    syncDaily();
+    answerLocked=true;
     const time=Math.max(1,(Date.now()-state.questionStartedAt)/1000);
     const isCorrect=Number(value)===state.answer;
     const stats=ensureTypeStats(state.currentType);
@@ -526,7 +570,7 @@
       $('levelModal').classList.remove('hidden');sound('level')
     }
     saveState();render();
-    setTimeout(generateQuestion,900)
+    nextQuestionTimer=setTimeout(guarded(generateQuestion),900)
   }
 
   function renderPets(){
@@ -534,8 +578,9 @@
     Object.entries(PETS).forEach(([key,p])=>{
       const b=document.createElement('button');
       b.className='pet-button'+(key===state.pet?' active':'');
-      b.innerHTML=`<img src="${p.image}" alt="${p.label}"><span><b>${p.label}</b><br><small>${state.pets[key].name}・Lv.${getLevel(key)}</small></span>`;
-      b.addEventListener('click',()=>{state.pet=key;saveState();render()});
+      b.innerHTML=`<img src="${p.image}" alt="${p.label}"><span><b>${p.label}</b><br><small></small></span>`;
+      b.querySelector('small').textContent=`${state.pets[key].name}・Lv.${getLevel(key)}`;
+      on(b,'click',()=>{state.pet=key;saveState();render()});
       wrap.appendChild(b)
     })
   }
@@ -557,7 +602,7 @@
       const row=document.createElement('div');row.className='item-row';
       row.innerHTML=`<div class="food-icon">${f.emoji}</div><div><b>${f.name}</b><br><small>${f.price} 金幣</small></div>`;
       const b=document.createElement('button');b.className='secondary';b.textContent='購買';b.disabled=state.coins<f.price;
-      b.addEventListener('click',()=>{if(state.coins<f.price)return;state.coins-=f.price;state.inventory[key]++;sound('buy');saveState();render()});
+      on(b,'click',()=>{if(state.coins<f.price)return;state.coins-=f.price;state.inventory[key]++;sound('buy');saveState();render()});
       row.appendChild(b);$('shopList').appendChild(row)
     })
   }
@@ -571,8 +616,9 @@
       div.innerHTML=`<div class="food-icon">${f.emoji}</div><b>${f.name}</b><p>庫存：${state.inventory[key]}</p>${fav?'<p>⭐ 最愛</p>':refused?'<p>❌ 不喜歡</p>':''}`;
       const b=document.createElement('button');b.className='primary';b.textContent='餵食';
       b.disabled=state.inventory[key]<=0||state.pets[state.pet].hunger>=100;
-      b.addEventListener('click',()=>{
+      on(b,'click',()=>{
         if(state.inventory[key]<=0)return;
+        syncDaily();
         const ps=state.pets[state.pet],name=ps.name;
         state.inventory[key]--;
         if(refused){
@@ -622,7 +668,13 @@
   }
 
   function render(){
+    syncDaily();observedDay=todayKey();
     applyHungerDecay();
+    renderView();
+  }
+
+  // Rollback uses only this view path; no daily refresh, hunger decay or new question.
+  function renderView(){
     const level=getLevel(),p=PETS[state.pet],ps=state.pets[state.pet],stageIndex=getEffectiveStageIndex(state.pet),stage=p.stages[stageIndex];
     $('playerNameDisplay').textContent=state.player.name||'尚未設定';
     $('coins').textContent=state.coins;$('level').textContent=level;$('correct').textContent=ps.correct;
@@ -648,62 +700,101 @@
     renderPets();renderEvolution();renderShop();renderBag();renderTypeStats();renderAI();renderDailyTasks();renderTeacherSummary();renderGacha();renderLogin();renderChest()
   }
 
-  $('savePlayerName').addEventListener('click',savePlayerName);
-  $('playerNameInput').addEventListener('keydown',event=>{if(event.key==='Enter')savePlayerName()});
-  $('editPlayerName').addEventListener('click',()=>openPlayerModal(true));
-  $('submitAnswer').addEventListener('click',submitAnswer);
-  $('answer').addEventListener('keydown',e=>{if(e.key==='Enter')submitAnswer()});
-  $('petImage').addEventListener('click',()=>interactPet('pet'));
+  on($('savePlayerName'),'click',savePlayerName);
+  on($('playerNameInput'),'keydown',event=>{if(event.key==='Enter')savePlayerName()});
+  on($('editPlayerName'),'click',()=>openPlayerModal(true));
+  on($('submitAnswer'),'click',submitAnswer);
+  on($('answer'),'keydown',e=>{if(e.key==='Enter')submitAnswer()});
+  on($('petImage'),'click',()=>interactPet('pet'));
   document.querySelectorAll('.pet-interact').forEach(button=>{
-    button.addEventListener('click',()=>interactPet(button.dataset.action))
+    on(button,'click',()=>interactPet(button.dataset.action))
   });
-  $('gradeSelect').addEventListener('change',()=>{
+  on($('gradeSelect'),'change',()=>{
     state.grade=Number($('gradeSelect').value);
     state.combo=0;
     saveState();render();generateQuestion();showNotice(`已切換到 ${state.grade} 年級`)
   });
-  $('saveName').addEventListener('click',()=>{
+  on($('saveName'),'click',()=>{
     const name=$('petNameInput').value.trim();
     if(name)state.pets[state.pet].name=name;
     saveState();render();showNotice('名字已儲存')
   });
-  $('soundToggle').addEventListener('click',()=>{state.soundOn=!state.soundOn;saveState();render()});
-  $('exportSave').addEventListener('click',()=>{
+  on($('soundToggle'),'click',()=>{state.soundOn=!state.soundOn;saveState();render()});
+  on($('exportSave'),'click',()=>{
     window.SaveSystem.exportToFile(state);
     showNotice('存檔已匯出')
   });
-  $('importSave').addEventListener('click',()=>$('importSaveFile').click());
-  $('importSaveFile').addEventListener('change',async event=>{
+  on($('importSave'),'click',()=>$('importSaveFile').click());
+  on($('importSaveFile'),'change',async event=>{
     const file=event.target.files&&event.target.files[0];
     if(!file)return;
     try{
-      const imported=await window.SaveSystem.importFromFile(file,defaultState,todayKey());
+      const imported=await window.SaveSystem.importFromFile(file,defaultState,todayKey(),{typeIds:Object.keys(TYPE_LABELS)});
+      window.SaveSystem.assertFresh();
+      const ignored=window.SaveSystem.lastImportReport.warnings.length;
       if(confirm('匯入後會覆蓋目前進度，確定繼續嗎？')){
-        state=imported;
-        saveState();
-        applyHungerDecay();
-        render();
-        generateQuestion();
-        showNotice('存檔匯入成功')
+        // R7-CL-001: snapshot before any mutation. On failure, attempt restore and VERIFY by re-read.
+        const previousState=clone(state),previousStorage=window.SaveSystem.snapshotStorage();
+        const previousDay=observedDay,previousLock=answerLocked;
+        const questionElements=['question','questionType','answer'].map(id=>document.querySelector('#'+id));
+        const previousQuestion=questionElements.map((el,i)=>i===2?el.value:el.textContent);
+        try{
+          syncDaily();
+          window.SaveSystem.refreshDaily(imported,todayKey());
+          state=window.SaveSystem.preserveDailyClaims(imported,state);
+          saveState();
+          applyHungerDecay();
+          render();
+          generateQuestion(true);
+          showNotice(ignored?`存檔匯入成功（已修正或忽略 ${ignored} 項不合規資料）`:'存檔匯入成功');
+          clearTimeout(nextQuestionTimer);nextQuestionTimer=null;
+        }catch(applyError){
+          if(window.SaveSystem.isStale()){stopStale(applyError,true);return;}
+          state=clone(previousState);observedDay=previousDay;answerLocked=previousLock;
+          let viewError=null;
+          try{
+            renderView();
+            questionElements.forEach((el,i)=>{if(i===2)el.value=previousQuestion[i];else el.textContent=previousQuestion[i]});
+          }catch(e){viewError=e;}
+          const memoryVerified=JSON.stringify(state)===JSON.stringify(previousState)&&observedDay===previousDay&&answerLocked===previousLock;
+          if(!memoryVerified){state=clone(previousState);observedDay=previousDay;answerLocked=previousLock;}
+          // Last operation affecting storage: one restore with read-back verification.
+          const finalVerified=window.SaveSystem.restoreStorage(previousStorage);
+          if(window.SaveSystem.isStale()){stopStale(applyError,true);return;}
+          if (finalVerified && finalVerified.ok && memoryVerified && !viewError) {
+            alert('匯入失敗，已確認還原原有存檔：'+applyError.message + '\n（注意：瀏覽器儲存機制無法提供絕對安全保證）');
+          } else {
+            const detail = finalVerified && finalVerified.errors && finalVerified.errors.length
+              ? '還原錯誤：' + finalVerified.errors.map(e => e.key + ':' + e.error).join('; ')
+              : viewError ? '畫面還原未完成：'+viewError.message : !memoryVerified ? '記憶體狀態比對不一致' : '重新讀取比對不一致或還原未完成';
+            alert('匯入失敗，還原未完成或無法確認：' + applyError.message + '\n' + detail + '\n原存檔可能受影響，請勿繼續操作並儘速匯出或檢查。');
+          }
+        }
       }
     }catch(error){
-      alert('匯入失敗：'+error.message)
+      if(window.SaveSystem.isStale())stopStale(error);else alert('匯入失敗：'+error.message)
     }finally{
       event.target.value=''
     }
   });
-  $('claimLogin').addEventListener('click',claimDailyLogin);
-  $('openChest').addEventListener('click',openTreasureChest);
-  $('gachaButton').addEventListener('click',useGacha);
-  $('resetToday').addEventListener('click',()=>{
-    if(confirm('確定要重設今天的紀錄嗎？')){
-      state.daily={date:todayKey(),answered:0,correct:0,feeds:0,maxCombo:0,gachaUsed:false};saveState();render();showNotice('今日紀錄已重設')
+  on($('claimLogin'),'click',claimDailyLogin);
+  on($('openChest'),'click',openTreasureChest);
+  on($('gachaButton'),'click',useGacha);
+  on($('resetToday'),'click',()=>{
+    if(syncDaily())render();
+    if(state.daily.date>todayKey()||state.daily.teacherResetUsed){showNotice('今日已重設或裝置日期異常');return}
+    if(confirm('確定要重設今天的紀錄嗎？已領取的獎勵不會重設。')){
+      if(syncDaily())render();
+      if(state.daily.date>todayKey()||state.daily.teacherResetUsed)return;
+      Object.assign(state.daily,{answered:0,correct:0,feeds:0,maxCombo:0,teacherResetUsed:true});saveState();render();showNotice('今日紀錄已重設')
     }
   });
-  $('closeModal').addEventListener('click',()=>$('levelModal').classList.add('hidden'));
+  on($('closeModal'),'click',()=>$('levelModal').classList.add('hidden'));
 
-  applyHungerDecay();
-  render();generateQuestion();
-  if(!state.player.name)openPlayerModal(false);
-  setInterval(()=>{if(applyHungerDecay())render()},60000)
+  guarded(()=>{applyHungerDecay();render();generateQuestion();
+    if(!state.player.name)openPlayerModal(false);})();
+  setInterval(guarded(()=>{if(applyHungerDecay())render()}),60000);
+  setInterval(guarded(checkDay),1000);
+  window.addEventListener('focus',guarded(checkDay));
+  document.addEventListener('visibilitychange',guarded(()=>{if(!document.hidden)checkDay()}))
 })();

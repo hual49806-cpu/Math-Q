@@ -8,8 +8,26 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="萌寵數學">
-<link rel="manifest" href="manifest.webmanifest">
-  <link rel="stylesheet" href="css/style.css">
+<meta name="mq-release" content="mq-v14-r9-r1">
+<link rel="manifest" href="releases/mq-v14-r9-r1/manifest.webmanifest">
+  <script>
+window.__mqAssetError = '';
+window.__mqAssetFail = function(asset) {
+  window.__mqAssetError = asset;
+  function stop() {
+    if (!document.body || document.getElementById('mqAssetFailure')) return;
+    const panel = document.createElement('div'); panel.id='mqAssetFailure'; panel.setAttribute('role','alert');
+    panel.style.cssText='position:fixed;inset:0;z-index:2147483647;background:white;color:#222;padding:24px;font:18px sans-serif';
+    panel.textContent='遊戲資產載入失敗（'+asset+'）。為保護存檔已停止啟動。請關閉遊戲分頁後重新開啟，勿清除存檔。';
+    document.body.appendChild(panel);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded',stop,{once:true});
+  else stop();
+};
+</script>
+<script>
+(function(){const path='releases/mq-v14-r9-r1/css/style.css';const integrity=location.protocol==='file:'?'':' integrity="sha256-YultZSsAtPmTSW5N0tYC6trkdsmuMJ6Fkb+wp3ZA7LE="';document.write('<link rel="stylesheet" href="'+path+'"'+integrity+' onerror="window.__mqAssetFail(&quot;style&quot;)">');})();
+</script>
 </head>
 <body>
   <div id="notice" class="notice" aria-live="polite"></div>
@@ -214,10 +232,24 @@
 
   <div id="notice" class="notice"></div>
 
-  <script src="js/save.js"></script>
-  <script src="js/app.js"></script>
-
-<script src="js/pwa.js"></script>
+<p id="mqPwaStatus" role="status" style="text-align:center;font-size:12px"></p>
+<script>
+// Classic parser-blocking script sequence. HTTP(S) checks SRI; file:// is local development only.
+window.__mqLoaded = {};
+window.__mqLoad = function(name, path, hash) {
+  const integrity = location.protocol === 'file:' ? '' : ' integrity="'+hash+'"';
+  document.write('<script src="'+path+'"'+integrity+' onload="window.__mqLoaded.'+name+'=true" onerror="window.__mqAssetFail(&quot;'+name+'&quot;)"><\/script>');
+};
+if(!window.__mqAssetError) window.__mqLoad('save','releases/mq-v14-r9-r1/js/save.js','sha256-D+BIbKld1PnkkQ02mzc4kfYs6rhzem5d95Vza9ITw90=');
+</script>
+<script>
+if(!window.__mqAssetError && window.__mqLoaded.save && window.SaveSystem) window.__mqLoad('app','releases/mq-v14-r9-r1/js/app.js','sha256-hsbIckFoZDQWLa8pnbESjSd9x9YONV0hE6+xN2hZlfo=');
+else if(!window.__mqAssetError) window.__mqAssetFail('save');
+</script>
+<script>
+if(!window.__mqAssetError && window.__mqLoaded.app) window.__mqLoad('pwa','releases/mq-v14-r9-r1/js/pwa.js','sha256-sE+RcVuQdprJkdRWIAyRzmtbWT7Eeyl+sudY8QY+Das=');
+else if(!window.__mqAssetError) window.__mqAssetFail('app');
+</script>
 
 </body>
 </html>
